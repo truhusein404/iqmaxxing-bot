@@ -493,3 +493,58 @@ def test_left_half_loop_uses_left_half_and_clamps_cursor() -> None:
     assert 6.0 <= loop._last_cursor_local[0] <= 324.0
     assert out.plan.target[0] < 324.0  # pulled inward toward left-half centre 165
     assert out.plan.target[1] == pytest.approx(270.0, abs=60.0)
+
+
+def test_half_field_loop_sets_padded_hazard_bounds() -> None:
+    cal = make_calibration()
+    act = FakeActuator((LEFT + 495, TOP + 270))
+    loop = BotLoop(None, act, make_half_cfg("right_half"), cal, kill_switch=lambda: False)
+    assert loop._hazard_bounds == (278, 0, 660, 540)
+    loop_full = BotLoop(None, act, make_cfg(), cal, kill_switch=lambda: False)
+    assert loop_full._hazard_bounds is None
+
+
+def test_loop_pause_mode_toggle_and_replay_save_hotkeys(tmp_path) -> None:
+    from iqbot.replay import ReplayRecorder, load_replay
+
+    cal = make_calibration()
+    act = FakeActuator((LEFT + 495, TOP + 270))
+    frames = [
+        CapturedFrame(frame=arena_frame(player=(495.0, 270.0)), timestamp=1.0 + i * 0.01)
+        for i in range(6)
+    ]
+    cap = FakeCapture(frames)  # type: ignore[arg-type]
+    pause_seq = iter([True, False, True, False])
+    mode_seq = iter([False, False, True, False])
+    save_seq = iter([False, False, False, True, False])
+    replay_out = tmp_path / "out.replay.json"
+    cfg = make_half_cfg("right_half")
+    geo = resolve_geometry(WIDTH, HEIGHT, cfg.geometry)
+    from iqbot.playfield import resolve_playfield
+
+    pf = resolve_playfield(cfg.playfield, geo)
+    rec = ReplayRecorder(WIDTH, HEIGHT, pf, geo, max_frames=50)
+    loop = BotLoop(
+        cap,
+        act,
+        cfg,
+        cal,
+        kill_switch=lambda: False,
+        pause_switch=lambda: next(pause_seq, False),
+        mode_switch=lambda: next(mode_seq, False),
+        save_replay_switch=lambda: next(save_seq, False),
+        recorder=rec,
+        replay_path=replay_out,
+        log_every_s=0.0,
+    )
+    stats = loop.run(max_frames=3)
+    assert stats.frames == 3
+    assert loop.paused is False
+    # F7 toggled right_half -> full.
+    assert loop.playfield.mode == "full"
+    assert loop._player_bounds is None
+    assert loop._hazard_bounds is None
+    # Replay was saved on exit (and F10 didn't fail when empty).
+    assert replay_out.is_file()
+    data = load_replay(replay_out)
+    assert len(data["frames"]) == 3

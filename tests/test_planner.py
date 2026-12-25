@@ -624,3 +624,29 @@ def test_half_playfield_scales_wall_pad_candidates_and_center() -> None:
         1.0 - np.linalg.norm(plan.candidates - center, axis=1) / half_diag, 0.0, 1.0
     )
     np.testing.assert_allclose(plan.center_reward, expected)
+
+
+def test_planner_avoids_static_telegraph_hazards_with_no_moving_balls() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(40.0, 80.0),
+        ring_angles=(8, 12),
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+    )
+    planner = Planner(cfg, g)
+    player = np.array([330.0, 270.0])
+    pred = empty_prediction()
+    # Without static hazards staying put is fine.
+    base = planner.plan(player, pred)
+    assert not base.hard_collision[0]
+    # Place a telegraph circle just to the right of the player (distance 42 > hit 36):
+    # staying put is safe, moving directly right collides, and moving away wins.
+    plan = planner.plan(player, pred, static_hazards=[(372.0, 270.0, 20.0)])
+    right_idx = int(np.argmin(np.linalg.norm(plan.candidates - [370.0, 270.0], axis=1)))
+    assert plan.hard_collision[right_idx]
+    assert not plan.hard_collision[plan.chosen_index]
+    assert plan.chosen_index != right_idx
+    assert plan.target[0] < player[0]
+    assert plan.hit_radii.shape == (1,)

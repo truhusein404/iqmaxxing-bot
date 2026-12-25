@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
@@ -42,10 +42,21 @@ class PlayerObservation:
     fallback: bool = False
 
 
+@dataclass(frozen=True)
+class TelegraphZone:
+    """A faint hollow warning ring/telegraph marker before hazards spawn."""
+
+    cx: float
+    cy: float
+    radius: float
+    area: int
+
+
 @dataclass
 class FrameDetections:
     hazards: list[Blob]
     player: PlayerObservation | None
+    telegraphs: list[TelegraphZone] = field(default_factory=list)
 
 
 def _check_frame(frame: np.ndarray) -> None:
@@ -127,21 +138,117 @@ def white_mask(frame: np.ndarray, cfg: VisionSettings) -> np.ndarray:
     return cv2.inRange(frame[:, :, :3], (low, low, low), (255, 255, 255))
 
 
+def _split_merged_component(
+    sub_mask: np.ndarray,
+    *,
+    left: int,
+    top: int,
+    ox: int,
+    oy: int,
+    full_w: int,
+    full_h: int,
+    min_area: int,
+    edge_radius: float,
+) -> list[Blob] | None:
+    """Split a large connected component using distance-transform peaks.
+
+    Returns ``None`` when fewer than two distinct peaks are found so a single
+    giant circular ball stays untouched.
+    """
+
+    dist = cv2.distanceTransform(sub_mask, cv2.DIST_L2, 5)
+    k = max(3, int(round(edge_radius)) | 1)
+    kernel = np.ones((k, k), dtype=np.uint8)
+    dilated = cv2.dilate(dist, kernel)
+    peak_mask = ((dist == dilated) & (dist >= 0.45 * edge_radius)).astype(np.uint8)
+    n_peaks, _peak_labels, _peak_stats, peak_centroids = cv2.connectedComponentsWithStats(
+        peak_mask, connectivity=8
+    )
+    if n_peaks <= 2:
+        return None
+
+    candidates: list[tuple[float, float, float]] = []
+    for p_label in range(1, n_peaks):
+        px = float(peak_centroids[p_label, 0])
+        py = float(peak_centroids[p_label, 1])
+        iy = max(0, min(sub_mask.shape[0] - 1, int(round(py))))
+        ix = max(0, min(sub_mask.shape[1] - 1, int(round(px))))
+        peak_val = float(dist[iy, ix])
+        if peak_val >= 0.45 * edge_radius:
+            candidates.append((peak_val, px, py))
+    if len(candidates) < 2:
+        return None
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    min_sep = 0.9 * edge_radius
+    kept: list[tuple[float, float, float]] = []
+    for peak_val, px, py in candidates:
+        if all(math.hypot(px - kx, py - ky) >= min_sep for _, kx, ky in kept):
+            kept.append((peak_val, px, py))
+    if len(kept) < 2:
+        return None
+
+    blobs: list[Blob] = []
+    for peak_val, px, py in kept:
+        cx = ox + left + px
+        cy = oy + top + py
+        r_est = max(float(peak_val), 1.0)
+        b_left = max(0, int(math.floor(cx - r_est)))
+        b_top = max(0, int(math.floor(cy - r_est)))
+        b_right = min(full_w, int(math.ceil(cx + r_est)))
+        b_bottom = min(full_h, int(math.ceil(cy + r_est)))
+        b_touches_edge = b_left <= 0 or b_top <= 0 or b_right >= full_w or b_bottom >= full_h
+        radius = max(float(peak_val), float(edge_radius)) if b_touches_edge else float(peak_val)
+        area = max(min_area, int(round(math.pi * radius * radius)))
+        blobs.append(
+            Blob(
+                cx=cx,
+                cy=cy,
+                area=area,
+                radius=radius,
+                left=b_left,
+                top=b_top,
+                width=max(1, b_right - b_left),
+                height=max(1, b_bottom - b_top),
+                touches_edge=b_touches_edge,
+            )
+        )
+    return blobs
+
+
 def extract_blobs(
     mask: np.ndarray,
     min_area: int,
     edge_radius: float | None = None,
+    *,
+    origin: tuple[int, int] = (0, 0),
+    full_shape: tuple[int, int] | None = None,
+    split_merged: bool = False,
 ) -> list[Blob]:
     """Extract centroids, areas and radii from a binary mask.
 
     ``edge_radius`` overrides the area-derived radius when a blob's bounding
     box touches the crop edge, because a partially visible ball would
-    otherwise have an underestimated hitbox.
+    otherwise have an underestimated hitbox.  When ``origin`` and
+    ``full_shape`` are provided, returned coordinates and edge checks are in
+    full-frame coordinates.  When ``split_merged`` is enabled, oversized
+    components with multiple distance-transform peaks are split into separate
+    blobs.
     """
 
     height, width = mask.shape[:2]
+    ox, oy = int(origin[0]), int(origin[1])
+    if full_shape is None:
+        full_h, full_w = oy + height, ox + width
+    else:
+        full_h, full_w = int(full_shape[0]), int(full_shape[1])
+
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    del labels  # only needed so OpenCV can label the components
+    split_area_threshold = (
+        1.75 * math.pi * (float(edge_radius) ** 2)
+        if split_merged and edge_radius is not None and edge_radius > 0
+        else math.inf
+    )
     blobs: list[Blob] = []
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
@@ -151,7 +258,31 @@ def extract_blobs(
         top = int(stats[label, cv2.CC_STAT_TOP])
         w = int(stats[label, cv2.CC_STAT_WIDTH])
         h = int(stats[label, cv2.CC_STAT_HEIGHT])
-        touches_edge = left <= 0 or top <= 0 or left + w >= width or top + h >= height
+        if area >= split_area_threshold and edge_radius is not None:
+            sub_mask = (labels[top : top + h, left : left + w] == label).astype(np.uint8)
+            split_blobs = _split_merged_component(
+                sub_mask,
+                left=left,
+                top=top,
+                ox=ox,
+                oy=oy,
+                full_w=full_w,
+                full_h=full_h,
+                min_area=min_area,
+                edge_radius=float(edge_radius),
+            )
+            if split_blobs is not None:
+                blobs.extend(split_blobs)
+                continue
+
+        global_left = ox + left
+        global_top = oy + top
+        touches_edge = (
+            global_left <= 0
+            or global_top <= 0
+            or global_left + w >= full_w
+            or global_top + h >= full_h
+        )
         radius = (
             float(edge_radius)
             if touches_edge and edge_radius is not None
@@ -159,18 +290,90 @@ def extract_blobs(
         )
         blobs.append(
             Blob(
-                cx=float(centroids[label, 0]),
-                cy=float(centroids[label, 1]),
+                cx=ox + float(centroids[label, 0]),
+                cy=oy + float(centroids[label, 1]),
                 area=area,
                 radius=radius,
-                left=left,
-                top=top,
+                left=global_left,
+                top=global_top,
                 width=w,
                 height=h,
                 touches_edge=touches_edge,
             )
         )
     return blobs
+
+
+def telegraph_mask(frame: np.ndarray, cfg: VisionSettings) -> np.ndarray:
+    """Faint-red telegraph mask excluding solid coral-red hazard balls."""
+
+    _check_frame(frame)
+    b = frame[:, :, 0]
+    g = frame[:, :, 1]
+    r = frame[:, :, 2]
+    r16 = r.astype(np.int16)
+    faint = (
+        (r > int(cfg.telegraph_min_r))
+        & ((r16 - g.astype(np.int16)) > int(cfg.telegraph_min_r_minus_g))
+        & ((r16 - b.astype(np.int16)) > int(cfg.telegraph_min_r_minus_b))
+    )
+    solid = red_mask(frame, cfg) > 0
+    return (faint & ~solid).astype(np.uint8)
+
+
+def extract_telegraphs(
+    frame: np.ndarray,
+    cfg: VisionSettings,
+    expected_ball_radius: float,
+    bounds: tuple[int, int, int, int] | None = None,
+) -> list[TelegraphZone]:
+    """Extract hollow faint-red warning ring/telegraph markers."""
+
+    if not cfg.detect_telegraphs:
+        return []
+    frame_h, frame_w = frame.shape[:2]
+    if bounds is None:
+        bx0, by0, bx1, by1 = 0, 0, frame_w, frame_h
+    else:
+        bx0 = max(0, min(frame_w, int(bounds[0])))
+        by0 = max(0, min(frame_h, int(bounds[1])))
+        bx1 = max(bx0, min(frame_w, int(bounds[2])))
+        by1 = max(by0, min(frame_h, int(bounds[3])))
+        if bx1 <= bx0 or by1 <= by0:
+            return []
+    roi = (
+        frame
+        if (bx0 == 0 and by0 == 0 and bx1 == frame_w and by1 == frame_h)
+        else frame[by0:by1, bx0:bx1]
+    )
+    mask = telegraph_mask(roi, cfg)
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    zones: list[TelegraphZone] = []
+    min_r = 0.5 * max(float(expected_ball_radius), 1.0)
+    max_r = 6.0 * max(float(expected_ball_radius), 1.0)
+    for label in range(1, count):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if area < cfg.telegraph_min_area:
+            continue
+        w = int(stats[label, cv2.CC_STAT_WIDTH])
+        h = int(stats[label, cv2.CC_STAT_HEIGHT])
+        if h <= 0 or abs((w / float(h)) - 1.0) > 0.45:
+            continue
+        fill = area / float(max(w * h, 1))
+        if fill > cfg.telegraph_max_fill:
+            continue
+        radius = 0.5 * max(w, h)
+        if not (min_r <= radius <= max_r):
+            continue
+        zones.append(
+            TelegraphZone(
+                cx=bx0 + float(centroids[label, 0]),
+                cy=by0 + float(centroids[label, 1]),
+                radius=radius,
+                area=area,
+            )
+        )
+    return zones
 
 
 def _fallback_player(
@@ -386,12 +589,42 @@ def extract_frame(
     fallback_player: tuple[float, float] | None = None,
     fallback_radius: float | None = None,
     player_bounds: tuple[int, int, int, int] | None = None,
+    hazard_bounds: tuple[int, int, int, int] | None = None,
 ) -> FrameDetections:
     """Run both masks and extract hazards + the player from one BGR frame."""
 
-    hazards = extract_blobs(
-        red_mask(frame, cfg), cfg.min_blob_area, edge_radius=expected_ball_radius
-    )
+    frame_h, frame_w = frame.shape[:2]
+    if hazard_bounds is None:
+        hx0, hy0, hx1, hy1 = 0, 0, frame_w, frame_h
+    else:
+        hx0 = max(0, min(frame_w, int(hazard_bounds[0])))
+        hy0 = max(0, min(frame_h, int(hazard_bounds[1])))
+        hx1 = max(hx0, min(frame_w, int(hazard_bounds[2])))
+        hy1 = max(hy0, min(frame_h, int(hazard_bounds[3])))
+    full_hazard = hx0 == 0 and hy0 == 0 and hx1 == frame_w and hy1 == frame_h
+    if hx1 <= hx0 or hy1 <= hy0:
+        hazards: list[Blob] = []
+        telegraphs: list[TelegraphZone] = []
+    else:
+        hazard_roi = frame if full_hazard else frame[hy0:hy1, hx0:hx1]
+        hazards = extract_blobs(
+            red_mask(hazard_roi, cfg),
+            cfg.min_blob_area,
+            edge_radius=expected_ball_radius,
+            origin=(hx0, hy0),
+            full_shape=(frame_h, frame_w),
+            split_merged=cfg.split_merged_blobs,
+        )
+        telegraphs = (
+            extract_telegraphs(
+                frame,
+                cfg,
+                expected_ball_radius=expected_ball_radius,
+                bounds=None if full_hazard else (hx0, hy0, hx1, hy1),
+            )
+            if cfg.detect_telegraphs
+            else []
+        )
     player = _extract_player_fast(
         frame,
         cfg,
@@ -400,4 +633,4 @@ def extract_frame(
         fallback_radius=fallback_radius,
         player_bounds=player_bounds,
     )
-    return FrameDetections(hazards=hazards, player=player)
+    return FrameDetections(hazards=hazards, player=player, telegraphs=telegraphs)

@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "iqbot contributors" }]
+authors = [{ name = "Houssein" }]
 keywords = [
   "iqmaxxing",
   "dodge-bot",
@@ -41,6 +41,11 @@ dependencies = [
 [project.optional-dependencies]
 bettercam = ["bettercam; sys_platform == 'win32'"]
 dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/truhusein404/iqmaxxing-bot"
+Repository = "https://github.com/truhusein404/iqmaxxing-bot"
+Issues = "https://github.com/truhusein404/iqmaxxing-bot/issues"
 
 [project.scripts]
 iqbot = "iqbot.cli:main"

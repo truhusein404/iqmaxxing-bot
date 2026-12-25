@@ -17,6 +17,7 @@ rectangle is the whole frame and everything behaves exactly as before.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .config import VALID_PLAYFIELD_MODES, PlayfieldSettings
@@ -88,6 +89,22 @@ class Playfield:
         x1 = max(x0, min(frame_width, round(self.x1)))
         y1 = max(y0, min(frame_height, round(self.y1)))
         return (x0, y0, x1, y1)
+
+    def hazard_int_bounds(self, frame_width: int, frame_height: int) -> tuple[int, int, int, int]:
+        """Integer pixel crop for hazard detection, padded by ``despawn_margin``.
+
+        In full mode this is the entire frame.  In half-field modes it covers
+        the active half plus the opponent-side approach margin so incoming
+        hazards are detected before crossing the midline while distant
+        opponent-half pixels are skipped.
+        """
+
+        if not self.is_half:
+            return (0, 0, frame_width, frame_height)
+        pad = math.ceil(max(0.0, self.despawn_margin))
+        x0 = max(0, min(frame_width, math.floor(self.x0) - pad))
+        x1 = max(x0, min(frame_width, math.ceil(self.x1) + pad))
+        return (x0, 0, x1, frame_height)
 
 
 def resolve_playfield(settings: PlayfieldSettings, geometry: ArenaGeometry) -> Playfield:

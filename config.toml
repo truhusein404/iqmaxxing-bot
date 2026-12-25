@@ -32,6 +32,14 @@ min_player_area = 6
 player_min_fill = 0.62          # roundness filter for white popups/text
 player_aspect_deviation = 0.5
 player_fallback_max_jump_px = 90.0
+split_merged_blobs = true       # distance-transform split for overlapping balls
+# Opt-in warning ring/telegraph detection (faint hollow red markers before bursts)
+detect_telegraphs = false
+telegraph_min_r = 110
+telegraph_min_r_minus_g = 30
+telegraph_min_r_minus_b = 30
+telegraph_min_area = 40
+telegraph_max_fill = 0.55
 
 [tracking]
 gate_px_at_60fps = 65.0         # association gate, shrinks at 120+ FPS

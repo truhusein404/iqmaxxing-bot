@@ -341,3 +341,84 @@ def test_vision_rejects_bad_frame_shapes() -> None:
         red_mask(np.zeros((10, 10), dtype=np.uint8), VisionSettings())
     with pytest.raises(VisionError):
         white_mask(np.zeros((10, 10, 4), dtype=np.uint8)[:, :, :2].copy(), VisionSettings())
+
+
+def test_extract_blobs_roi_origin_and_full_shape() -> None:
+    full = np.zeros((200, 300), dtype=np.uint8)
+    # Blob inside ROI touching the ROI left edge (x=100), not the full frame.
+    cv2.circle(full, (105, 100), 12, 1, thickness=-1)
+    roi = full[:, 100:]
+    blobs = extract_blobs(
+        roi, min_area=20, edge_radius=12.0, origin=(100, 0), full_shape=(200, 300)
+    )
+    assert len(blobs) == 1
+    # Clipped on the ROI left edge (x=100), so centroid shifts slightly right of 105.
+    assert 105.0 < blobs[0].cx < 110.0
+    assert blobs[0].cy == pytest.approx(100.0, abs=1.0)
+    assert blobs[0].touches_edge is False
+    assert blobs[0].left == 100
+
+
+def test_extract_frame_hazard_bounds_skips_distant_opponent_balls() -> None:
+    cfg = VisionSettings()
+    frame = _frame(660, 540)
+    _draw_ball(frame, 100, 270, 12)  # far opponent half: ignored
+    _draw_ball(frame, 300, 270, 12)  # within 52px approach margin: kept
+    _draw_ball(frame, 500, 270, 12)  # own half: kept
+    _draw_player(frame, 495, 270)
+    det = extract_frame(
+        frame,
+        cfg,
+        12.0,
+        6.0,
+        fallback_player=(495.0, 270.0),
+        player_bounds=(330, 0, 660, 540),
+        hazard_bounds=(278, 0, 660, 540),
+    )
+    xs = sorted(round(b.cx) for b in det.hazards)
+    assert len(xs) == 2
+    assert xs[0] == pytest.approx(300, abs=2)
+    assert xs[1] == pytest.approx(500, abs=2)
+
+
+def test_split_merged_blobs_splits_overlapping_balls_and_keeps_single_giant() -> None:
+    mask = np.zeros((200, 200), dtype=np.uint8)
+    # Two overlapping radius-12 balls separated by 18 px (connected component).
+    cv2.circle(mask, (60, 80), 12, 1, thickness=-1)
+    cv2.circle(mask, (78, 80), 12, 1, thickness=-1)
+    unsplit = extract_blobs(mask, min_area=20, edge_radius=12.0, split_merged=False)
+    assert len(unsplit) == 1
+    split = extract_blobs(mask, min_area=20, edge_radius=12.0, split_merged=True)
+    assert len(split) == 2
+    xs = sorted(b.cx for b in split)
+    assert xs[0] == pytest.approx(60.0, abs=2.5)
+    assert xs[1] == pytest.approx(78.0, abs=2.5)
+
+    # A single giant circular ball (radius 20) has area > 1.75*pi*12^2 but only
+    # one distance-transform peak, so it must stay a single blob.
+    giant_mask = np.zeros((200, 200), dtype=np.uint8)
+    cv2.circle(giant_mask, (100, 100), 20, 1, thickness=-1)
+    giant_blobs = extract_blobs(giant_mask, min_area=20, edge_radius=12.0, split_merged=True)
+    assert len(giant_blobs) == 1
+    assert giant_blobs[0].radius > 18.0
+
+
+def test_extract_telegraphs_opt_in_detects_hollow_ring_only() -> None:
+    frame = _frame(320, 240)
+    # Faint hollow warning ring (R=145, G=35, B=35 in BGR order).
+    cv2.circle(frame, (120, 120), 28, (35, 35, 145), thickness=2)
+    # Solid bright red ball must NOT be detected as a telegraph.
+    _draw_ball(frame, 230, 120, 12)
+
+    cfg_off = VisionSettings(detect_telegraphs=False)
+    assert extract_frame(frame, cfg_off, 12.0, 6.0).telegraphs == []
+
+    cfg_on = VisionSettings(detect_telegraphs=True)
+    det = extract_frame(frame, cfg_on, 12.0, 6.0)
+    assert len(det.hazards) == 1
+    assert det.hazards[0].cx == pytest.approx(230.0, abs=1.0)
+    assert len(det.telegraphs) == 1
+    tel = det.telegraphs[0]
+    assert tel.cx == pytest.approx(120.0, abs=2.0)
+    assert tel.cy == pytest.approx(120.0, abs=2.0)
+    assert tel.radius == pytest.approx(28.0, abs=3.0)

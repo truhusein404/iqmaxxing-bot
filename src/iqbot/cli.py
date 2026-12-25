@@ -35,13 +35,19 @@ from .geometry import (
 )
 from .loop import BotError, BotLoop
 from .playfield import resolve_playfield
+from .replay import ReplayError, ReplayRecorder, default_replay_path, render_replay
 from .winapi import (
     IS_WINDOWS,
+    VK_F6,
+    VK_F7,
+    VK_F10,
     enable_dpi_awareness,
     enumerate_monitors,
     get_cursor_pos,
     is_escape_down,
+    is_key_down,
 )
+from .wizard import run_quickstart_wizard
 
 logger = logging.getLogger("iqbot")
 
@@ -66,10 +72,32 @@ def build_parser() -> argparse.ArgumentParser:
     common = _common_parser()
     parser = argparse.ArgumentParser(
         prog="python -m iqbot",
-        description="Low-latency arena dodge bot for playiqmaxxing.com (Windows).",
+        description=(
+            "Low-latency arena dodge bot for playiqmaxxing.com (Windows). "
+            "Run without arguments to launch the interactive quickstart wizard."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"iqbot {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    p_start = sub.add_parser(
+        "start",
+        parents=[common],
+        help="Interactive quickstart wizard (same as running iqbot with no arguments)",
+    )
+    p_start.add_argument("--arena", default="arena.json", help="Calibration JSON file")
+    p_start.add_argument(
+        "--countdown",
+        type=float,
+        default=2.0,
+        help="Seconds to wait before moving the cursor (default: 2.0)",
+    )
+    p_start.add_argument(
+        "--record-frames",
+        type=int,
+        default=360,
+        help="Rolling replay buffer size in frames (default: 360)",
+    )
 
     p_cal = sub.add_parser(
         "calibrate",
@@ -161,6 +189,38 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=2.0,
         help="Seconds between telemetry log lines (default: 2.0, 0 disables)",
+    )
+    p_run.add_argument(
+        "--record",
+        nargs="?",
+        const="auto",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Save a rolling replay JSON on F10/stop (optional path; default: replays/replay_*.json)"
+        ),
+    )
+    p_run.add_argument(
+        "--record-frames",
+        type=int,
+        default=360,
+        help="Rolling replay buffer size in frames (default: 360)",
+    )
+
+    p_rep = sub.add_parser(
+        "replay",
+        parents=[common],
+        help="Inspect or render a saved replay JSON to MP4/PNG frames",
+    )
+    p_rep.add_argument("file", help="Path to a saved replay JSON file")
+    p_rep.add_argument("--out", default=None, help="Output MP4 video path")
+    p_rep.add_argument("--out-dir", default=None, help="Output directory for PNG frames")
+    p_rep.add_argument("--fps", type=float, default=30.0, help="Video FPS (default: 30.0)")
+    p_rep.add_argument(
+        "--last",
+        type=int,
+        default=None,
+        help="Only inspect/render the last N frames",
     )
 
     p_doc = sub.add_parser(
@@ -261,29 +321,34 @@ def _countdown(seconds: float) -> bool:
         time.sleep(0.01)
 
 
-def _cmd_run(args: argparse.Namespace, cfg: BotConfig) -> int:
+def _run_with_calibration(
+    cfg: BotConfig,
+    calibration: ArenaCalibration,
+    *,
+    monitor_index: int | None = None,
+    replay_path: Path | None = None,
+    record_frames: int = 360,
+    countdown: float = 2.0,
+    max_frames: int | None = None,
+    seed: int | None = None,
+    telemetry_interval: float = 2.0,
+) -> int:
     monitors = enumerate_monitors()
-    calibration = ArenaCalibration.load(args.arena)
-
-    if args.monitor is not None:
-        if not 0 <= args.monitor < len(monitors):
+    if monitor_index is not None:
+        if not 0 <= monitor_index < len(monitors):
             raise ArenaFileError(
-                f"--monitor {args.monitor} does not exist (available: 0..{len(monitors) - 1})"
+                f"--monitor {monitor_index} does not exist (available: 0..{len(monitors) - 1})"
             )
-        monitor = monitors[args.monitor]
+        monitor = monitors[monitor_index]
         if not monitor.rect.contains_rect(calibration.rect):
             raise ArenaFileError(
                 f"Arena {calibration.rect.to_tuple()} is not on monitor "
-                f"{args.monitor} {monitor.rect.to_tuple()}. Recalibrate."
+                f"{monitor_index} {monitor.rect.to_tuple()}. Recalibrate."
             )
-        calibration = replace(calibration, monitor=args.monitor, monitor_rect=monitor.rect)
+        calibration = replace(calibration, monitor=monitor_index, monitor_rect=monitor.rect)
     else:
         monitor = validate_calibration(calibration, monitors)
 
-    if args.backend:
-        cfg.capture.backend = args.backend
-    if args.playfield:
-        cfg.playfield.mode = args.playfield
     geometry = resolve_geometry(calibration.rect.width, calibration.rect.height, cfg.geometry)
     playfield = resolve_playfield(cfg.playfield, geometry)
 
@@ -308,18 +373,28 @@ def _cmd_run(args: argparse.Namespace, cfg: BotConfig) -> int:
     )
     logger.info(
         "Radii: ball=%.2fpx player=%.2fpx safety=%.1fpx; backend request=%s; "
-        "ESC is the kill switch",
+        "ESC=stop F6=pause F7=mode F10=replay",
         geometry.ball_radius,
         geometry.player_radius,
         cfg.planner.safety_margin_px,
         cfg.capture.backend,
     )
 
-    if not _countdown(float(args.countdown)):
+    if not _countdown(float(countdown)):
         return 0
     if is_escape_down():
         print("ESC is held - not starting.")
         return 0
+
+    recorder: ReplayRecorder | None = None
+    if replay_path is not None:
+        recorder = ReplayRecorder(
+            geometry.frame_width,
+            geometry.frame_height,
+            playfield,
+            geometry,
+            max_frames=max(1, int(record_frames)),
+        )
 
     capture = create_capture(cfg.capture.backend, monitor, calibration.rect, cfg.capture)
     try:
@@ -330,13 +405,63 @@ def _cmd_run(args: argparse.Namespace, cfg: BotConfig) -> int:
             cfg,
             calibration,
             geometry=geometry,
-            humanizer_seed=args.seed,
-            log_every_s=float(args.telemetry_interval),
+            humanizer_seed=seed,
+            log_every_s=float(telemetry_interval),
+            pause_switch=lambda: is_key_down(VK_F6),
+            mode_switch=lambda: is_key_down(VK_F7),
+            save_replay_switch=lambda: is_key_down(VK_F10),
+            recorder=recorder,
+            replay_path=replay_path,
         )
-        loop.run(max_frames=args.max_frames)
+        loop.run(max_frames=max_frames)
         return 0
     finally:
         capture.close()
+
+
+def _cmd_run(args: argparse.Namespace, cfg: BotConfig) -> int:
+    calibration = ArenaCalibration.load(args.arena)
+    if args.backend:
+        cfg.capture.backend = args.backend
+    if args.playfield:
+        cfg.playfield.mode = args.playfield
+    replay_path: Path | None = None
+    if args.record is not None:
+        replay_path = default_replay_path() if args.record == "auto" else Path(args.record)
+    return _run_with_calibration(
+        cfg,
+        calibration,
+        monitor_index=args.monitor,
+        replay_path=replay_path,
+        record_frames=int(args.record_frames),
+        countdown=float(args.countdown),
+        max_frames=args.max_frames,
+        seed=args.seed,
+        telemetry_interval=float(args.telemetry_interval),
+    )
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    summary = render_replay(
+        args.file,
+        out_video=args.out,
+        out_dir=args.out_dir,
+        fps=float(args.fps),
+        last_n=args.last,
+    )
+    clr = f"{summary['min_clearance']:.2f}px" if summary["min_clearance"] is not None else "inf"
+    print(
+        f"Replay {args.file}: frames={summary['frames']} duration={summary['duration_s']:.3f}s "
+        f"avg_fps={summary['avg_fps']:.1f} max_balls={summary['max_balls']} "
+        f"fallbacks={summary['fallback_frames']} "
+        f"hard_collisions={summary['hard_collision_frames']} "
+        f"min_clearance={clr}"
+    )
+    if args.out:
+        print(f"Rendered video: {args.out}")
+    if args.out_dir:
+        print(f"Rendered PNG frames: {args.out_dir}")
+    return 0
 
 
 def _cmd_doctor(args: argparse.Namespace, cfg: BotConfig) -> int:
@@ -387,9 +512,19 @@ def main(argv: list[str] | None = None) -> int:
     enable_dpi_awareness()
     parser = build_parser()
     args = parser.parse_args(argv)
-    _configure_logging(args.log_level)
+    _configure_logging(getattr(args, "log_level", "INFO"))
     try:
-        cfg = load_config(_resolve_config_path(args))
+        if args.command == "replay":
+            return _cmd_replay(args)
+        config_path = _resolve_config_path(args) if hasattr(args, "config") else None
+        cfg = load_config(config_path)
+        if args.command is None or args.command == "start":
+            return run_quickstart_wizard(
+                cfg,
+                arena_path=getattr(args, "arena", "arena.json"),
+                countdown=float(getattr(args, "countdown", 2.0)),
+                record_frames=int(getattr(args, "record_frames", 360)),
+            )
         if args.command == "calibrate":
             return _cmd_calibrate(args, cfg)
         if args.command == "run":
@@ -406,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         CalibrationError,
         CaptureError,
         ActuationError,
+        ReplayError,
         BotError,
     ) as exc:
         logger.error("%s", exc)

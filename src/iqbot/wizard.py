@@ -1,0 +1,225 @@
+"""Interactive quickstart wizard for effortless setup and launch."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from . import __version__
+from .calibration import (
+    CalibrationCancelled,
+    CalibrationError,
+    auto_calibrate,
+    run_manual_calibration,
+)
+from .config import BotConfig
+from .geometry import ArenaCalibration, validate_calibration
+from .replay import default_replay_path
+from .winapi import enumerate_monitors
+
+
+def _prompt(
+    message: str,
+    input_fn: Callable[[str], str],
+    *,
+    default: str = "",
+) -> str:
+    raw = input_fn(message).strip()
+    return raw if raw else default
+
+
+def _prompt_choice(
+    title: str,
+    options: list[str],
+    default_index: int,
+    input_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+) -> int:
+    print_fn(title)
+    for idx, label in enumerate(options, start=1):
+        marker = " (default)" if idx == default_index else ""
+        print_fn(f"  [{idx}] {label}{marker}")
+    valid = {str(i) for i in range(1, len(options) + 1)}
+    while True:
+        choice = _prompt(
+            f"Choose [1-{len(options)}] ({default_index}): ", input_fn, default=str(default_index)
+        )
+        if choice in valid:
+            return int(choice)
+        print_fn(f"Please enter a number between 1 and {len(options)}.")
+
+
+def _prompt_yes_no(
+    message: str,
+    *,
+    default: bool,
+    input_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+) -> bool:
+    hint = "[Y/n]" if default else "[y/N]"
+    while True:
+        ans = _prompt(f"{message} {hint}: ", input_fn, default="y" if default else "n").casefold()
+        if ans in ("y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        print_fn("Please answer y or n.")
+
+
+def run_quickstart_wizard(
+    cfg: BotConfig,
+    *,
+    arena_path: str = "arena.json",
+    countdown: float = 2.0,
+    record_frames: int = 360,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+    runner: Callable[[BotConfig, ArenaCalibration, str, Path | None, int, float], int]
+    | None = None,
+) -> int:
+    """Walk the user through mode, calibration, and replay choices, then start."""
+
+    try:
+        print_fn(f"iqbot v{__version__} - Quickstart")
+        print_fn("Make sure playiqmaxxing.com is open in windowed mode (sensitivity >= 1.0).")
+        print_fn("")
+
+        default_mode_idx = {"right_half": 1, "full": 2, "left_half": 3}.get(cfg.playfield.mode, 1)
+        mode_idx = _prompt_choice(
+            "Which game mode are you playing?",
+            [
+                "Ranked 1v1 / Warm-up (right half)",
+                "Solo / Normal arena (full screen)",
+                "Mirror / Replay (left half)",
+            ],
+            default_mode_idx,
+            input_fn,
+            print_fn,
+        )
+        mode = {1: "right_half", 2: "full", 3: "left_half"}[mode_idx]
+        cfg.playfield.mode = mode
+
+        if mode == "full":
+            print_fn("")
+            default_bounce_idx = 2 if cfg.prediction.bounce_mode == "bounce" else 1
+            bounce_idx = _prompt_choice(
+                "Wall physics:",
+                ["Normal (despawn at edges)", "BANDE (bounce off walls)"],
+                default_bounce_idx,
+                input_fn,
+                print_fn,
+            )
+            cfg.prediction.bounce_mode = "bounce" if bounce_idx == 2 else "despawn"
+
+        print_fn("")
+        monitors = enumerate_monitors()
+        arena_file = Path(arena_path)
+        existing: ArenaCalibration | None = None
+        if arena_file.is_file():
+            try:
+                loaded = ArenaCalibration.load(arena_file)
+                validate_calibration(loaded, monitors)
+                existing = loaded
+            except Exception as exc:
+                print_fn(f"Existing calibration '{arena_file}' is invalid: {exc}")
+
+        calibration: ArenaCalibration | None = None
+        if existing is not None:
+            cal_idx = _prompt_choice(
+                "Calibration:",
+                [
+                    (
+                        f"Use existing calibration ({existing.rect.width}x{existing.rect.height}, "
+                        f"monitor {existing.monitor})"
+                    ),
+                    "Auto-detect arena border",
+                    "Manual calibration (F8 / F9 corners)",
+                ],
+                1,
+                input_fn,
+                print_fn,
+            )
+            if cal_idx == 1:
+                calibration = existing
+            elif cal_idx == 2:
+                cal_action = "auto"
+            else:
+                cal_action = "manual"
+        else:
+            if not arena_file.is_file():
+                print_fn(f"No calibration file found at '{arena_file}'.")
+            cal_idx = _prompt_choice(
+                "Calibration:",
+                [
+                    "Auto-detect arena border",
+                    "Manual calibration (F8 / F9 corners)",
+                ],
+                1,
+                input_fn,
+                print_fn,
+            )
+            cal_action = "auto" if cal_idx == 1 else "manual"
+
+        if calibration is None:
+            if cal_action == "auto":
+                try:
+                    calibration, detection, _captured, _probe = auto_calibrate(
+                        monitors,
+                        cfg.calibration,
+                        cfg.capture,
+                        cfg.geometry,
+                    )
+                    print_fn(
+                        f"Detected arena: {calibration.rect.width}x{calibration.rect.height} "
+                        f"(aspect={detection.aspect:.4f}, monitor {calibration.monitor})"
+                    )
+                except CalibrationError as exc:
+                    print_fn(f"Auto-detect failed: {exc}")
+                    if _prompt_yes_no(
+                        "Switch to manual calibration (F8/F9)?",
+                        default=True,
+                        input_fn=input_fn,
+                        print_fn=print_fn,
+                    ):
+                        calibration = run_manual_calibration(monitors, cfg.geometry)
+                    else:
+                        return 2
+            else:
+                calibration = run_manual_calibration(monitors, cfg.geometry)
+
+            saved_path = calibration.save(arena_file)
+            print_fn(f"Saved calibration to {saved_path}")
+
+        print_fn("")
+        record_replay = _prompt_yes_no(
+            "Record rolling replay on stop / F10?",
+            default=False,
+            input_fn=input_fn,
+            print_fn=print_fn,
+        )
+        replay_path = default_replay_path() if record_replay else None
+
+        print_fn("")
+        print_fn("Controls: F6 = Pause/Resume | F7 = Switch Mode | F10 = Save Replay | ESC = Stop")
+        if replay_path is not None:
+            print_fn(f"Replay will save to: {replay_path}")
+        print_fn("")
+
+        if runner is not None:
+            return runner(cfg, calibration, str(arena_file), replay_path, record_frames, countdown)
+
+        from .cli import _run_with_calibration
+
+        return _run_with_calibration(
+            cfg,
+            calibration,
+            replay_path=replay_path,
+            record_frames=record_frames,
+            countdown=countdown,
+        )
+    except CalibrationCancelled as exc:
+        print_fn(f"\n{exc}")
+        return 130
+    except (EOFError, KeyboardInterrupt):
+        print_fn("\nCancelled.")
+        return 130

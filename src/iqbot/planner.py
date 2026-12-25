@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -183,6 +184,7 @@ class Planner:
         prediction: Prediction,
         player_radius: float | None = None,
         previous_direction: np.ndarray | None = None,
+        static_hazards: Sequence[tuple[float, float, float]] | None = None,
     ) -> Plan:
         cfg = self.cfg
         p = np.asarray(player_pos, dtype=np.float64)
@@ -200,7 +202,8 @@ class Planner:
         hard_collision = np.zeros((n_cand,), dtype=bool)
         min_clearance = np.full((n_cand,), np.inf, dtype=np.float64)
 
-        if prediction.n_balls and n_intervals:
+        has_static = bool(static_hazards)
+        if (prediction.n_balls or has_static) and n_intervals:
             # Player path from tau=0 through every prediction sample, using the
             # real servo limits (speed cap + response time) rather than a
             # teleport.  (C, T+1, 2)
@@ -212,57 +215,84 @@ class Planner:
                 self.max_speed_px_s,
                 self.response_s,
             )
-            # Ball path from tau=0 (current tracked position) onwards.  (B, T+1, 2)
-            ball_start = self._ball_start_positions(prediction)
-            ball_path = np.concatenate([ball_start[:, None, :], prediction.positions], axis=1)
-            # Relative motion per interval.  The minimum distance between two
-            # linearly moving points over an interval is the distance from the
-            # origin to the relative segment r0 -> r1.  This catches crossings
-            # *between* samples (no tunnelling through a ball during a fast
-            # sidestep).
-            rel = player_path[:, None, :, :] - ball_path[None, :, :, :]
-            r0 = rel[:, :, :-1, :]
-            seg = rel[:, :, 1:, :] - r0
-            seg_sq = np.einsum("...i,...i->...", seg, seg)
-            proj = -np.einsum("...i,...i->...", r0, seg) / np.maximum(seg_sq, 1e-18)
-            u = np.clip(proj, 0.0, 1.0)
-            closest = r0 + u[..., None] * seg
-            distances = np.linalg.norm(closest, axis=-1)  # (C, B, T)
 
-            # An interval counts as live when the ball is valid at either end
-            # (a ball that despawns between samples was still inside the arena
-            # for part of the interval).
-            # Interval 0 is [tau=0, t_0]: the ball is alive at tau=0, so it
-            # inherits t_0's validity.  Later intervals count only when the
-            # ball is present at both endpoints (a sample marked invalid was
-            # already gone / off-arena).
-            valid_interval = np.concatenate(
-                [
-                    prediction.valid[:, :1],
-                    prediction.valid[:, :-1] & prediction.valid[:, 1:],
-                ],
-                axis=1,
-            )
-            valid = valid_interval[None, :, :]  # (1, B, T)
-            effective = distances - hit_radii[None, :, None]
+            path_parts: list[np.ndarray] = []
+            valid_parts: list[np.ndarray] = []
+            radius_parts: list[np.ndarray] = []
 
-            # Hard death check: any interval whose minimum centre distance is
-            # inside a ball's inflated collision radius disqualifies the
-            # candidate.  Samples at tau=0..t_0 are included, which is exactly
-            # where a large jump used to tunnel through incoming balls.
-            collision_samples = valid & (distances < hit_radii[None, :, None])
-            hard_collision = np.any(collision_samples, axis=(1, 2))
+            if prediction.n_balls:
+                # Ball path from tau=0 (current tracked position) onwards.  (B, T+1, 2)
+                ball_start = self._ball_start_positions(prediction)
+                path_parts.append(
+                    np.concatenate([ball_start[:, None, :], prediction.positions], axis=1)
+                )
+                # Interval 0 is [tau=0, t_0]: the ball is alive at tau=0, so it
+                # inherits t_0's validity.  Later intervals count only when the
+                # ball is present at both endpoints (a sample marked invalid was
+                # already gone / off-arena).
+                valid_parts.append(
+                    np.concatenate(
+                        [
+                            prediction.valid[:, :1],
+                            prediction.valid[:, :-1] & prediction.valid[:, 1:],
+                        ],
+                        axis=1,
+                    )
+                )
+                radius_parts.append(hit_radii)
 
-            clearance_samples = np.where(valid, effective, np.inf)
-            min_clearance = np.min(clearance_samples, axis=(1, 2))
+            if has_static and static_hazards is not None:
+                arr = np.asarray(static_hazards, dtype=np.float64)
+                if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] > 0:
+                    s_count = arr.shape[0]
+                    s_pos = np.broadcast_to(arr[:, None, :2], (s_count, n_intervals + 1, 2)).copy()
+                    s_valid = np.ones((s_count, n_intervals), dtype=bool)
+                    s_hit = r_player + arr[:, 2] + self.cfg.safety_margin_px
+                    path_parts.append(s_pos)
+                    valid_parts.append(s_valid)
+                    radius_parts.append(s_hit)
 
-            # Steep inverse-square clearance cost, exponentially discounted so
-            # imminent threats dominate far-away ones.
-            slack = np.maximum(effective, 1.0)
-            inv_sq = 1.0 / (slack * slack)
-            weights = np.exp(-cfg.threat_decay_per_s * times)  # (T,)
-            inv_sq = np.where(valid, inv_sq, 0.0)
-            threat_penalty = np.einsum("t,cbt->c", weights, inv_sq)
+            if path_parts:
+                ball_path = path_parts[0] if len(path_parts) == 1 else np.concatenate(path_parts)
+                valid_interval = (
+                    valid_parts[0] if len(valid_parts) == 1 else np.concatenate(valid_parts)
+                )
+                hit_radii = (
+                    radius_parts[0] if len(radius_parts) == 1 else np.concatenate(radius_parts)
+                )
+                # Relative motion per interval.  The minimum distance between two
+                # linearly moving points over an interval is the distance from the
+                # origin to the relative segment r0 -> r1.  This catches crossings
+                # *between* samples (no tunnelling through a ball during a fast
+                # sidestep).
+                rel = player_path[:, None, :, :] - ball_path[None, :, :, :]
+                r0 = rel[:, :, :-1, :]
+                seg = rel[:, :, 1:, :] - r0
+                seg_sq = np.einsum("...i,...i->...", seg, seg)
+                proj = -np.einsum("...i,...i->...", r0, seg) / np.maximum(seg_sq, 1e-18)
+                u = np.clip(proj, 0.0, 1.0)
+                closest = r0 + u[..., None] * seg
+                distances = np.linalg.norm(closest, axis=-1)  # (C, B+S, T)
+
+                valid = valid_interval[None, :, :]  # (1, B+S, T)
+                effective = distances - hit_radii[None, :, None]
+
+                # Hard death check: any interval whose minimum centre distance is
+                # inside a hazard's inflated collision radius disqualifies the
+                # candidate.
+                collision_samples = valid & (distances < hit_radii[None, :, None])
+                hard_collision = np.any(collision_samples, axis=(1, 2))
+
+                clearance_samples = np.where(valid, effective, np.inf)
+                min_clearance = np.min(clearance_samples, axis=(1, 2))
+
+                # Steep inverse-square clearance cost, exponentially discounted so
+                # imminent threats dominate far-away ones.
+                slack = np.maximum(effective, 1.0)
+                inv_sq = 1.0 / (slack * slack)
+                weights = np.exp(-cfg.threat_decay_per_s * times)  # (T,)
+                inv_sq = np.where(valid, inv_sq, 0.0)
+                threat_penalty = np.einsum("t,cbt->c", weights, inv_sq)
 
         # Wall / corner penalty, measured from the active field's edges (for
         # ranked half-field play the midline and the outer wall are the edges).

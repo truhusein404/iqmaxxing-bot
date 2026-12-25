@@ -18,6 +18,9 @@ build/
 arena.json
 calibration.png
 calibration_debug.png
+replays/
+*.replay.json
+*.mp4
 *.log
 
 # Editors

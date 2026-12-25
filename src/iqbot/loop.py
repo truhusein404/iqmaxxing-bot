@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -14,8 +15,9 @@ from .capture import CaptureBackend, CapturedFrame, CaptureError
 from .config import BotConfig
 from .geometry import ArenaCalibration, ArenaGeometry, resolve_geometry
 from .planner import Plan, Planner
-from .playfield import resolve_playfield
+from .playfield import Playfield, resolve_playfield
 from .prediction import BallPredictor, Prediction
+from .replay import ReplayRecorder, default_replay_path
 from .tracking import BallTracker, Track
 from .vision import FrameDetections, PlayerObservation, extract_frame
 from .winapi import is_escape_down
@@ -139,6 +141,11 @@ class BotLoop:
         calibration: ArenaCalibration,
         *,
         kill_switch: Callable[[], bool] = is_escape_down,
+        pause_switch: Callable[[], bool] | None = None,
+        mode_switch: Callable[[], bool] | None = None,
+        save_replay_switch: Callable[[], bool] | None = None,
+        recorder: ReplayRecorder | None = None,
+        replay_path: str | Path | None = None,
         geometry: ArenaGeometry | None = None,
         humanizer_seed: int | None = None,
         log_every_s: float = 2.0,
@@ -153,6 +160,11 @@ class BotLoop:
             self.rect.width, self.rect.height, config.geometry
         )
         self.kill_switch = kill_switch
+        self.pause_switch = pause_switch
+        self.mode_switch = mode_switch
+        self.save_replay_switch = save_replay_switch
+        self.recorder = recorder
+        self.replay_path = Path(replay_path) if replay_path is not None else None
         self.log_every_s = float(log_every_s)
         self.log = logger_ or logger
 
@@ -164,8 +176,15 @@ class BotLoop:
         self.playfield = resolve_playfield(config.playfield, self.geometry)
         # In half-field play (ranked 1v1) the opponent's white dot is rendered
         # in the other half; only search for our own dot inside the active one.
+        # Hazard search is padded by despawn_margin so approaching balls near
+        # the midline are still seen early while distant opponent balls are skipped.
         self._player_bounds = (
             self.playfield.int_bounds(self.width, self.height) if self.playfield.is_half else None
+        )
+        self._hazard_bounds = (
+            self.playfield.hazard_int_bounds(self.width, self.height)
+            if self.playfield.is_half
+            else None
         )
         self.tracker = BallTracker(config.tracking)
         self.predictor = BallPredictor(config.prediction)
@@ -178,6 +197,7 @@ class BotLoop:
         )
         self.humanizer = Humanizer(config.humanize, seed=humanizer_seed)
         self.stats = LoopStats()
+        self.paused = False
 
         self._prev_frame_ts: float | None = None
         self._prev_direction: np.ndarray | None = None
@@ -185,6 +205,55 @@ class BotLoop:
 
         cursor = self.actuator.position()
         self._last_cursor_local = self._clamp_local(self._screen_to_local(cursor))
+
+    # ------------------------------------------------------------------ mode helpers
+    def set_playfield_mode(self, mode: str) -> Playfield:
+        """Switch the active playfield at runtime and reset tracking state."""
+
+        self.config.playfield.mode = mode
+        self.playfield = resolve_playfield(self.config.playfield, self.geometry)
+        self._player_bounds = (
+            self.playfield.int_bounds(self.width, self.height) if self.playfield.is_half else None
+        )
+        self._hazard_bounds = (
+            self.playfield.hazard_int_bounds(self.width, self.height)
+            if self.playfield.is_half
+            else None
+        )
+        self.planner = Planner(
+            self.config.planner,
+            self.geometry,
+            self.config.tracking.uncertain_margin_px,
+            self.config.actuation,
+            playfield=self.playfield,
+        )
+        self.tracker = BallTracker(self.config.tracking)
+        self._prev_direction = None
+        self._prev_frame_ts = None
+        self._last_cursor_local = self._clamp_local(self._last_cursor_local)
+        self.log.info(
+            "Switched playfield to %s (active x=%.1f..%.1f)",
+            self.playfield.mode,
+            self.playfield.x0,
+            self.playfield.x1,
+        )
+        return self.playfield
+
+    def cycle_playfield_mode(self) -> Playfield:
+        """Toggle between half-field and full-arena modes."""
+
+        next_mode = "full" if self.playfield.is_half else "right_half"
+        return self.set_playfield_mode(next_mode)
+
+    def save_replay(self, path: str | Path | None = None) -> Path | None:
+        """Save the rolling replay buffer if non-empty."""
+
+        if self.recorder is None or len(self.recorder) == 0:
+            return None
+        target = Path(path) if path is not None else (self.replay_path or default_replay_path())
+        saved = self.recorder.save(target)
+        self.log.info("Saved replay (%d frames) to %s", len(self.recorder), saved)
+        return saved
 
     # ------------------------------------------------------------------ helpers
     def _screen_to_local(self, screen_pos: tuple[int, int]) -> np.ndarray:
@@ -251,6 +320,7 @@ class BotLoop:
             fallback_player=self._fallback_local(),
             fallback_radius=self._last_player_radius,
             player_bounds=self._player_bounds,
+            hazard_bounds=self._hazard_bounds,
         )
         timings["vision_ms"] = (time.perf_counter() - t) * 1000.0
 
@@ -286,6 +356,11 @@ class BotLoop:
 
         # 5) Candidate scoring and selection.
         t = time.perf_counter()
+        static_hazards = (
+            [(z.cx, z.cy, z.radius) for z in detections.telegraphs]
+            if detections.telegraphs
+            else None
+        )
         # Never let anti-aliasing / partial white-threshold area shrink the
         # player's hit radius below the geometry-derived reference.
         plan = self.planner.plan(
@@ -293,6 +368,7 @@ class BotLoop:
             prediction,
             player_radius=max(player_radius, self.geometry.player_radius),
             previous_direction=self._prev_direction,
+            static_hazards=static_hazards,
         )
         timings["planning_ms"] = (time.perf_counter() - t) * 1000.0
 
@@ -348,7 +424,7 @@ class BotLoop:
             plan_score=plan.score,
             target=plan.target,
         )
-        return StepOutcome(
+        outcome = StepOutcome(
             plan=plan,
             prediction=prediction,
             tracks=tracks,
@@ -361,6 +437,9 @@ class BotLoop:
             dt_s=dt,
             timings_ms=timings,
         )
+        if self.recorder is not None:
+            self.recorder.record(outcome, self.playfield)
+        return outcome
 
     # ------------------------------------------------------------------ main loop
     def run(self, max_frames: int | None = None) -> LoopStats:
@@ -372,11 +451,43 @@ class BotLoop:
         self.stats.started_perf = time.perf_counter()
         last_log = time.perf_counter()
         processed = 0
+        prev_pause = False
+        prev_mode = False
+        prev_save = False
 
         while max_frames is None or processed < max_frames:
             if self.kill_switch():
                 self.log.info("Kill switch pressed (ESC) - stopping.")
                 break
+
+            if self.pause_switch is not None:
+                pause_down = bool(self.pause_switch())
+                if pause_down and not prev_pause:
+                    self.paused = not self.paused
+                    if self.paused:
+                        self.log.info("Paused (F6 to resume, ESC to stop).")
+                    else:
+                        self.tracker = BallTracker(self.config.tracking)
+                        self._prev_frame_ts = None
+                        self._prev_direction = None
+                        self.log.info("Resumed.")
+                prev_pause = pause_down
+
+            if self.mode_switch is not None:
+                mode_down = bool(self.mode_switch())
+                if mode_down and not prev_mode:
+                    self.cycle_playfield_mode()
+                prev_mode = mode_down
+
+            if self.save_replay_switch is not None:
+                save_down = bool(self.save_replay_switch())
+                if save_down and not prev_save:
+                    self.save_replay()
+                prev_save = save_down
+
+            if self.paused:
+                time.sleep(0.02)
+                continue
 
             t_cap = time.perf_counter()
             try:
@@ -409,5 +520,7 @@ class BotLoop:
                 last_log = now
 
         self.stats.ended_perf = time.perf_counter()
+        if self.recorder is not None and self.replay_path is not None and len(self.recorder) > 0:
+            self.save_replay(self.replay_path)
         self.log.info("Stopped. %s", self.stats.summary_line())
         return self.stats

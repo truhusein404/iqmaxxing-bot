@@ -52,8 +52,21 @@ def test_parser_calibrate_run_doctor() -> None:
     args = parser.parse_args(["doctor", "--arena", "x.json"])
     assert args.command == "doctor" and args.arena == "x.json"
 
-    with pytest.raises(SystemExit):
-        parser.parse_args([])
+    # Zero arguments selects the quickstart wizard instead of exiting.
+    args = parser.parse_args([])
+    assert args.command is None
+    args = parser.parse_args(["start", "--arena", "custom.json", "--countdown", "0"])
+    assert args.command == "start" and args.arena == "custom.json" and args.countdown == 0.0
+    args = parser.parse_args(["run", "--record"])
+    assert args.command == "run" and args.record == "auto" and args.record_frames == 360
+    args = parser.parse_args(["run", "--record", "r.json", "--record-frames", "120"])
+    assert args.record == "r.json" and args.record_frames == 120
+    args = parser.parse_args(
+        ["replay", "r.json", "--out", "v.mp4", "--out-dir", "frames", "--last", "5"]
+    )
+    assert args.command == "replay" and args.file == "r.json" and args.out == "v.mp4"
+    assert args.out_dir == "frames" and args.last == 5
+
     with pytest.raises(SystemExit):
         parser.parse_args(["calibrate"])  # auto/manual required
     with pytest.raises(SystemExit):
@@ -272,3 +285,17 @@ def test_shipped_config_is_valid() -> None:
     cfg = cli.load_config(ROOT / "config.toml")
     assert isinstance(cfg, BotConfig)
     cfg.validate()
+
+
+def test_main_zero_args_invokes_wizard(monkeypatch) -> None:
+    called: dict = {}
+
+    def fake_wizard(cfg, **kwargs) -> int:
+        called["cfg"] = cfg
+        called.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "run_quickstart_wizard", fake_wizard)
+    rc = main([])
+    assert rc == 0
+    assert called["arena_path"] == "arena.json"

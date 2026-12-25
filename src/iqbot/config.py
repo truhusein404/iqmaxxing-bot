@@ -57,6 +57,13 @@ class VisionSettings:
     player_min_fill: float = 0.62
     player_aspect_deviation: float = 0.5
     player_fallback_max_jump_px: float = 90.0
+    split_merged_blobs: bool = True
+    detect_telegraphs: bool = False
+    telegraph_min_r: int = 110
+    telegraph_min_r_minus_g: int = 30
+    telegraph_min_r_minus_b: int = 30
+    telegraph_min_area: int = 40
+    telegraph_max_fill: float = 0.55
 
 
 @dataclass
@@ -201,6 +208,10 @@ class BotConfig:
             "white_min",
             "min_blob_area",
             "min_player_area",
+            "telegraph_min_r",
+            "telegraph_min_r_minus_g",
+            "telegraph_min_r_minus_b",
+            "telegraph_min_area",
         ):
             if getattr(v, name) < 0:
                 errors.append(f"vision.{name} must be >= 0")
@@ -210,6 +221,8 @@ class BotConfig:
             errors.append("vision.player_aspect_deviation must be in [0, 1)")
         if v.player_fallback_max_jump_px <= 0:
             errors.append("vision.player_fallback_max_jump_px must be > 0")
+        if not 0.0 < v.telegraph_max_fill <= 1.0:
+            errors.append("vision.telegraph_max_fill must be in (0, 1]")
 
         if t.gate_px_at_60fps <= 0 or t.min_gate_px <= 0 or t.max_gate_px < t.min_gate_px:
             errors.append("tracking gate distances are invalid")

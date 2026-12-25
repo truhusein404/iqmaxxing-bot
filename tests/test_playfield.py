@@ -96,3 +96,18 @@ def test_playfield_clamp_and_bounds_helpers_are_consistent() -> None:
     assert pf.int_bounds(660, 540) == (330, 0, 660, 540)
     # out-of-range bounds are clipped to the frame
     assert pf.int_bounds(500, 400) == (330, 0, 500, 400)
+
+
+def test_hazard_int_bounds_pads_half_fields_and_preserves_full() -> None:
+    pf_full = resolve_playfield(PlayfieldSettings(mode="full"), geometry())
+    assert pf_full.hazard_int_bounds(660, 540) == (0, 0, 660, 540)
+
+    pf_right = resolve_playfield(PlayfieldSettings(mode="right_half"), geometry())
+    assert pf_right.hazard_int_bounds(660, 540) == (330 - 52, 0, 660, 540)
+
+    pf_left = resolve_playfield(PlayfieldSettings(mode="left_half"), geometry())
+    assert pf_left.hazard_int_bounds(660, 540) == (0, 0, 330 + 52, 540)
+
+    # 2x zoom scales the 52 px approach margin to 104 px.
+    pf_2x = resolve_playfield(PlayfieldSettings(mode="right_half"), geometry(1320, 1080))
+    assert pf_2x.hazard_int_bounds(1320, 1080) == (660 - 104, 0, 1320, 1080)
