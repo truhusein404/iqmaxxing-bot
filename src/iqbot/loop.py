@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -201,12 +202,50 @@ class BotLoop:
 
         self._prev_frame_ts: float | None = None
         self._prev_direction: np.ndarray | None = None
+        self._prev_target: np.ndarray | None = None
+        self._urgency: float = 0.0
         self._last_player_radius = float(self.geometry.player_radius)
 
         cursor = self.actuator.position()
         self._last_cursor_local = self._clamp_local(self._screen_to_local(cursor))
+        self._cursor_float_local = self._last_cursor_local.copy()
+        self._last_sent_screen: tuple[int, int] | None = None
 
     # ------------------------------------------------------------------ mode helpers
+    def _reset_runtime_state(self) -> None:
+        self.tracker = BallTracker(self.config.tracking)
+        self.humanizer.reset()
+        self._prev_direction = None
+        self._prev_target = None
+        self._prev_frame_ts = None
+        self._urgency = 0.0
+        self._last_sent_screen = None
+
+    def _compute_urgency(
+        self,
+        plan: Plan,
+        prediction: Prediction,
+        has_static: bool,
+        dt: float,
+    ) -> float:
+        if prediction.n_balls == 0 and not has_static:
+            raw = 0.0
+        else:
+            chosen = plan.chosen_index
+            scale = float(self.geometry.scale)
+            min_clr = float(plan.min_clearance[chosen])
+            hi = 90.0 * scale
+            lo = 15.0 * scale
+            if bool(plan.hard_collision[chosen]) or min_clr <= lo:
+                raw = 1.0
+            elif min_clr >= hi:
+                raw = 0.0
+            else:
+                raw = (hi - min_clr) / max(hi - lo, 1e-6)
+        decayed = self._urgency * math.exp(-max(0.0, float(dt)) / 0.35)
+        self._urgency = max(raw, decayed)
+        return self._urgency
+
     def set_playfield_mode(self, mode: str) -> Playfield:
         """Switch the active playfield at runtime and reset tracking state."""
 
@@ -227,10 +266,9 @@ class BotLoop:
             self.config.actuation,
             playfield=self.playfield,
         )
-        self.tracker = BallTracker(self.config.tracking)
-        self._prev_direction = None
-        self._prev_frame_ts = None
+        self._reset_runtime_state()
         self._last_cursor_local = self._clamp_local(self._last_cursor_local)
+        self._cursor_float_local = self._last_cursor_local.copy()
         self.log.info(
             "Switched playfield to %s (active x=%.1f..%.1f)",
             self.playfield.mode,
@@ -329,7 +367,7 @@ class BotLoop:
         tracks = self.tracker.update(detections.hazards, timestamp)
         timings["tracking_ms"] = (time.perf_counter() - t) * 1000.0
 
-        # 3) Constant-velocity look-ahead.
+        # 3) Constant-velocity look-ahead (with missed-frame occlusion & lead).
         t = time.perf_counter()
         prediction = self.predictor.predict(
             tracks,
@@ -337,6 +375,7 @@ class BotLoop:
             self.height,
             self.geometry.ball_radius,
             playfield=self.playfield,
+            now=timestamp,
         )
         timings["prediction_ms"] = (time.perf_counter() - t) * 1000.0
 
@@ -363,31 +402,57 @@ class BotLoop:
         )
         # Never let anti-aliasing / partial white-threshold area shrink the
         # player's hit radius below the geometry-derived reference.
-        plan = self.planner.plan(
+        eff_player_radius = max(player_radius, self.geometry.player_radius)
+        # If we have already arrived within a couple pixels of the previous
+        # target, ignore the stale heading so continuity_bonus cannot slingshot
+        # the player past the destination it just reached.
+        eff_prev_dir = self._prev_direction
+        if (
+            self._prev_target is not None
+            and float(np.linalg.norm(self._prev_target - player_pos)) <= 2.5
+        ):
+            eff_prev_dir = None
+        base_plan = self.planner.plan(
             player_pos,
             prediction,
-            player_radius=max(player_radius, self.geometry.player_radius),
-            previous_direction=self._prev_direction,
+            player_radius=eff_player_radius,
+            previous_direction=eff_prev_dir,
+            static_hazards=static_hazards,
+        )
+        plan = self.planner.refine_plan(
+            player_pos,
+            prediction,
+            base_plan,
+            player_radius=eff_player_radius,
+            previous_direction=eff_prev_dir,
+            previous_target=self._prev_target,
             static_hazards=static_hazards,
         )
         timings["planning_ms"] = (time.perf_counter() - t) * 1000.0
 
-        # Remember the previous target direction for anti-jitter continuity.
+        # Remember the previous target and direction for hysteresis / continuity.
+        # Clear direction once arrived so continuity_bonus never slingshots the
+        # player past the exact target it just reached.
+        self._prev_target = plan.target.copy()
         plan_vec = plan.target - player_pos
         plan_norm = float(np.linalg.norm(plan_vec))
         if plan_norm > 1.0:
             self._prev_direction = plan_vec / plan_norm
+        else:
+            self._prev_direction = None
 
         # 6) Humanisation + time-based cursor servo + OS-level actuation.
         t = time.perf_counter()
         # First frame (or duplicate capture timestamps): assume one 60 Hz frame
         # so the servo still advances instead of stalling.
         dt_move = dt if dt is not None and dt > 0.0 else 1.0 / 60.0
+        urgency = self._compute_urgency(plan, prediction, bool(static_hazards), dt_move)
         modulated_target, speed, response = self.humanizer.modulate(
             plan.target,
             self.config.actuation.max_speed_px_s,
             self.config.actuation.response_s,
             dt_move,
+            urgency=urgency,
         )
         desired_local = self._clamp_local(np.asarray(modulated_target, dtype=np.float64))
 
@@ -396,20 +461,45 @@ class BotLoop:
         # its player box in ranked 1v1), so the servo starts from the clamped
         # position - the same place the white player dot is actually drawn.
         current_local = self._clamp_local(self._screen_to_local(current_screen))
-        next_local = self._clamp_local(
-            damped_step(
-                current_local,
-                desired_local,
-                dt_move,
-                speed,
-                response,
+        # Preserve sub-pixel position across high-FPS frames, resyncing if the
+        # cursor moved externally (or on the very first step).
+        if (
+            self._last_sent_screen is None
+            or math.hypot(
+                current_screen[0] - self._last_sent_screen[0],
+                current_screen[1] - self._last_sent_screen[1],
             )
-        )
+            > 1.5
+        ):
+            self._cursor_float_local = current_local.copy()
+        if self.config.humanize.enabled:
+            next_local = self._clamp_local(
+                self.humanizer.step_cursor(
+                    self._cursor_float_local,
+                    desired_local,
+                    dt_move,
+                    speed,
+                    response,
+                    urgency=urgency,
+                )
+            )
+        else:
+            next_local = self._clamp_local(
+                damped_step(
+                    self._cursor_float_local,
+                    desired_local,
+                    dt_move,
+                    speed,
+                    response,
+                )
+            )
+        self._cursor_float_local = next_local.copy()
         target_screen = (
             self.rect.left + float(next_local[0]),
             self.rect.top + float(next_local[1]),
         )
         actual_screen = self.actuator.move_to_screen(*target_screen)
+        self._last_sent_screen = actual_screen
         self._last_cursor_local = self._clamp_local(self._screen_to_local(actual_screen))
         timings["actuation_ms"] = (time.perf_counter() - t) * 1000.0
         timings["total_ms"] = (time.perf_counter() - total_start) * 1000.0
@@ -467,9 +557,7 @@ class BotLoop:
                     if self.paused:
                         self.log.info("Paused (F6 to resume, ESC to stop).")
                     else:
-                        self.tracker = BallTracker(self.config.tracking)
-                        self._prev_frame_ts = None
-                        self._prev_direction = None
+                        self._reset_runtime_state()
                         self.log.info("Resumed.")
                 prev_pause = pause_down
 

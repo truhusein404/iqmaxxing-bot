@@ -76,6 +76,7 @@ class TrackingSettings:
     radius_ema_alpha: float = 0.35
     reset_gap_s: float = 0.15
     uncertain_margin_px: float = 14.0
+    bounce_snap_speed_px_s: float = 100.0
 
 
 @dataclass
@@ -83,6 +84,7 @@ class PredictionSettings:
     horizon_s: float = 0.85
     step_s: float = 0.05
     bounce_mode: str = "despawn"  # "despawn" or "bounce"
+    latency_lead_s: float = 0.0
 
 
 @dataclass
@@ -114,6 +116,10 @@ class PlanningSettings:
     corner_penalty_multiplier: float = 2.0
     center_weight: float = 0.6
     continuity_weight: float = 0.25
+    target_hysteresis: float = 0.20
+    escape_weight: float = 6.0
+    escape_probe_radius_px: float = 38.0
+    refine_tight_clearance_px: float = 55.0
 
 
 @dataclass
@@ -138,6 +144,12 @@ class HumanizeSettings:
     speed_variation: float = 0.06
     response_variation: float = 0.10
     update_s: float = 0.25
+    inertia_s: float = 0.020
+    arc_strength: float = 0.08
+    calm_speed_scale: float = 0.78
+    panic_speed_scale: float = 1.25
+    panic_response_scale: float = 0.78
+    idle_settle_px: float = 5.0
 
 
 @dataclass
@@ -234,11 +246,15 @@ class BotConfig:
             errors.append("tracking.radius_ema_alpha must be in (0, 1]")
         if t.reset_gap_s <= 0 or t.uncertain_margin_px < 0:
             errors.append("tracking.reset_gap_s must be > 0 and uncertain_margin_px >= 0")
+        if t.bounce_snap_speed_px_s < 0:
+            errors.append("tracking.bounce_snap_speed_px_s must be >= 0")
 
         if p.horizon_s <= 0 or p.step_s <= 0 or p.horizon_s < p.step_s:
             errors.append("prediction.horizon_s and step_s must be > 0 and horizon_s >= step_s")
         if p.bounce_mode not in VALID_BOUNCE_MODES:
             errors.append("prediction.bounce_mode must be 'despawn' or 'bounce'")
+        if p.latency_lead_s < 0:
+            errors.append("prediction.latency_lead_s must be >= 0")
 
         if self.playfield.mode not in VALID_PLAYFIELD_MODES:
             errors.append("playfield.mode must be 'full', 'right_half' or 'left_half'")
@@ -266,6 +282,12 @@ class BotConfig:
             errors.append("planner.corner_penalty_multiplier must be >= 1")
         if pl.center_weight < 0 or pl.continuity_weight < 0:
             errors.append("planner center/continuity weights must be >= 0")
+        if pl.target_hysteresis < 0 or pl.escape_weight < 0:
+            errors.append("planner.target_hysteresis and escape_weight must be >= 0")
+        if pl.escape_probe_radius_px <= 0:
+            errors.append("planner.escape_probe_radius_px must be > 0")
+        if pl.refine_tight_clearance_px < 0:
+            errors.append("planner.refine_tight_clearance_px must be >= 0")
 
         if a.mode not in VALID_ACTUATION_MODES:
             errors.append("actuation.mode must be 'absolute' or 'relative'")
@@ -280,6 +302,18 @@ class BotConfig:
             errors.append("humanize.speed_variation must be in [0, 1)")
         if not 0.0 <= h.response_variation < 1.0:
             errors.append("humanize.response_variation must be in [0, 1)")
+        if h.inertia_s < 0:
+            errors.append("humanize.inertia_s must be >= 0")
+        if not 0.0 <= h.arc_strength <= 0.5:
+            errors.append("humanize.arc_strength must be in [0, 0.5]")
+        if not 0.0 < h.calm_speed_scale <= 2.0:
+            errors.append("humanize.calm_speed_scale must be in (0, 2]")
+        if not 0.0 < h.panic_speed_scale <= 3.0 or h.panic_speed_scale < h.calm_speed_scale:
+            errors.append("humanize.panic_speed_scale must be in [calm_speed_scale, 3]")
+        if not 0.0 < h.panic_response_scale <= 2.0:
+            errors.append("humanize.panic_response_scale must be in (0, 2]")
+        if h.idle_settle_px < 0:
+            errors.append("humanize.idle_settle_px must be >= 0")
 
         if c.backend not in VALID_CAPTURE_BACKENDS:
             errors.append("capture.backend must be 'auto', 'dxcam', 'bettercam' or 'mss'")

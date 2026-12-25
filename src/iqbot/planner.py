@@ -178,32 +178,107 @@ class Planner:
             return pos[:, 0, :] - slope * times[0]
         return pos[:, 0, :].copy()
 
-    def plan(
+    def _build_hazards(
         self,
-        player_pos: np.ndarray,
         prediction: Prediction,
-        player_radius: float | None = None,
-        previous_direction: np.ndarray | None = None,
-        static_hazards: Sequence[tuple[float, float, float]] | None = None,
-    ) -> Plan:
-        cfg = self.cfg
-        p = np.asarray(player_pos, dtype=np.float64)
-        if p.shape != (2,):
-            raise ValueError(f"player_pos must have shape (2,), got {p.shape}")
-        r_player = self.player_radius if player_radius is None else float(player_radius)
+        r_player: float,
+        static_hazards: Sequence[tuple[float, float, float]] | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Assemble combined moving + static hazard paths, validity, and radii.
 
-        candidates = self.build_candidates(p)
-        n_cand = candidates.shape[0]
+        Returns ``(ball_path, valid_interval, hit_radii, physical_radii)`` or
+        ``None`` when there are no hazards to check.
+        """
+
         times = np.asarray(prediction.times, dtype=np.float64)
         n_intervals = int(times.size)
+        if n_intervals == 0:
+            return None
+
+        path_parts: list[np.ndarray] = []
+        valid_parts: list[np.ndarray] = []
+        hit_parts: list[np.ndarray] = []
+        phys_parts: list[np.ndarray] = []
+
+        if prediction.n_balls:
+            ball_start = self._ball_start_positions(prediction)
+            path_parts.append(
+                np.concatenate([ball_start[:, None, :], prediction.positions], axis=1)
+            )
+            valid_parts.append(
+                np.concatenate(
+                    [
+                        prediction.valid[:, :1],
+                        prediction.valid[:, :-1] & prediction.valid[:, 1:],
+                    ],
+                    axis=1,
+                )
+            )
+            ball_r = np.maximum(self.ball_radius, prediction.radii)
+            phys_r = r_player + ball_r
+            hit_r = phys_r + self.cfg.safety_margin_px
+            hit_r = hit_r + np.where(prediction.confirmed, 0.0, self.uncertain_margin_px)
+            hit_parts.append(hit_r)
+            phys_parts.append(phys_r)
+
+        if static_hazards:
+            arr = np.asarray(static_hazards, dtype=np.float64)
+            if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] > 0:
+                s_count = arr.shape[0]
+                s_pos = np.broadcast_to(arr[:, None, :2], (s_count, n_intervals + 1, 2)).copy()
+                s_valid = np.ones((s_count, n_intervals), dtype=bool)
+                s_phys = r_player + arr[:, 2]
+                s_hit = s_phys + self.cfg.safety_margin_px
+                path_parts.append(s_pos)
+                valid_parts.append(s_valid)
+                hit_parts.append(s_hit)
+                phys_parts.append(s_phys)
+
+        if not path_parts:
+            return None
+
+        ball_path = path_parts[0] if len(path_parts) == 1 else np.concatenate(path_parts)
+        valid_interval = valid_parts[0] if len(valid_parts) == 1 else np.concatenate(valid_parts)
+        hit_radii = hit_parts[0] if len(hit_parts) == 1 else np.concatenate(hit_parts)
+        physical_radii = phys_parts[0] if len(phys_parts) == 1 else np.concatenate(phys_parts)
+        return ball_path, valid_interval, hit_radii, physical_radii
+
+    def _score_candidates(
+        self,
+        p: np.ndarray,
+        candidates: np.ndarray,
+        prediction: Prediction,
+        r_player: float,
+        previous_direction: np.ndarray | None,
+        static_hazards: Sequence[tuple[float, float, float]] | None,
+        *,
+        hazards: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        cfg = self.cfg
+        n_cand = candidates.shape[0]
+        times = np.asarray(prediction.times, dtype=np.float64)
         hit_radii = self._hit_radii(prediction, r_player)
 
         threat_penalty = np.zeros((n_cand,), dtype=np.float64)
         hard_collision = np.zeros((n_cand,), dtype=bool)
+        true_collision = np.zeros((n_cand,), dtype=bool)
+        severity_penalty = np.zeros((n_cand,), dtype=np.float64)
         min_clearance = np.full((n_cand,), np.inf, dtype=np.float64)
 
-        has_static = bool(static_hazards)
-        if (prediction.n_balls or has_static) and n_intervals:
+        if hazards is None and (prediction.n_balls or static_hazards) and times.size:
+            hazards = self._build_hazards(prediction, r_player, static_hazards)
+
+        if hazards is not None:
+            ball_path, valid_interval, hit_radii, physical_radii = hazards
             # Player path from tau=0 through every prediction sample, using the
             # real servo limits (speed cap + response time) rather than a
             # teleport.  (C, T+1, 2)
@@ -216,83 +291,52 @@ class Planner:
                 self.response_s,
             )
 
-            path_parts: list[np.ndarray] = []
-            valid_parts: list[np.ndarray] = []
-            radius_parts: list[np.ndarray] = []
+            # Relative motion per interval.  The minimum distance between two
+            # linearly moving points over an interval is the distance from the
+            # origin to the relative segment r0 -> r1.  This catches crossings
+            # *between* samples (no tunnelling through a ball during a fast
+            # sidestep).
+            rel = player_path[:, None, :, :] - ball_path[None, :, :, :]
+            r0 = rel[:, :, :-1, :]
+            seg = rel[:, :, 1:, :] - r0
+            seg_sq = np.einsum("...i,...i->...", seg, seg)
+            proj = -np.einsum("...i,...i->...", r0, seg) / np.maximum(seg_sq, 1e-18)
+            u = np.clip(proj, 0.0, 1.0)
+            closest = r0 + u[..., None] * seg
+            distances = np.linalg.norm(closest, axis=-1)  # (C, B+S, T)
 
-            if prediction.n_balls:
-                # Ball path from tau=0 (current tracked position) onwards.  (B, T+1, 2)
-                ball_start = self._ball_start_positions(prediction)
-                path_parts.append(
-                    np.concatenate([ball_start[:, None, :], prediction.positions], axis=1)
+            valid = valid_interval[None, :, :]  # (1, B+S, T)
+            effective = distances - hit_radii[None, :, None]
+
+            # Tier 1: inflated hit radius (safety + uncertainty margins).
+            collision_samples = valid & (distances < hit_radii[None, :, None])
+            hard_collision = np.any(collision_samples, axis=(1, 2))
+            # Tier 2: true physical collision radius (no safety/uncertainty margin).
+            phys_samples = valid & (distances < physical_radii[None, :, None])
+            true_collision = np.any(phys_samples, axis=(1, 2))
+
+            if np.any(hard_collision):
+                pen_arr = np.where(collision_samples, hit_radii[None, :, None] - distances, 0.0)
+                max_pen = np.max(pen_arr, axis=(1, 2))
+                horizon_pad = float(times[-1]) + 1.0
+                hit_times = np.where(collision_samples, times[None, None, :], horizon_pad)
+                earliest_hit = np.min(hit_times, axis=(1, 2))
+                # Among colliding candidates, prefer shallower penetration and
+                # later impact; safe candidates are strictly unaffected.
+                severity_penalty = np.where(
+                    hard_collision, 100.0 * max_pen - 50.0 * earliest_hit, 0.0
                 )
-                # Interval 0 is [tau=0, t_0]: the ball is alive at tau=0, so it
-                # inherits t_0's validity.  Later intervals count only when the
-                # ball is present at both endpoints (a sample marked invalid was
-                # already gone / off-arena).
-                valid_parts.append(
-                    np.concatenate(
-                        [
-                            prediction.valid[:, :1],
-                            prediction.valid[:, :-1] & prediction.valid[:, 1:],
-                        ],
-                        axis=1,
-                    )
-                )
-                radius_parts.append(hit_radii)
 
-            if has_static and static_hazards is not None:
-                arr = np.asarray(static_hazards, dtype=np.float64)
-                if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] > 0:
-                    s_count = arr.shape[0]
-                    s_pos = np.broadcast_to(arr[:, None, :2], (s_count, n_intervals + 1, 2)).copy()
-                    s_valid = np.ones((s_count, n_intervals), dtype=bool)
-                    s_hit = r_player + arr[:, 2] + self.cfg.safety_margin_px
-                    path_parts.append(s_pos)
-                    valid_parts.append(s_valid)
-                    radius_parts.append(s_hit)
+            clearance_samples = np.where(valid, effective, np.inf)
+            min_clearance = np.min(clearance_samples, axis=(1, 2))
 
-            if path_parts:
-                ball_path = path_parts[0] if len(path_parts) == 1 else np.concatenate(path_parts)
-                valid_interval = (
-                    valid_parts[0] if len(valid_parts) == 1 else np.concatenate(valid_parts)
-                )
-                hit_radii = (
-                    radius_parts[0] if len(radius_parts) == 1 else np.concatenate(radius_parts)
-                )
-                # Relative motion per interval.  The minimum distance between two
-                # linearly moving points over an interval is the distance from the
-                # origin to the relative segment r0 -> r1.  This catches crossings
-                # *between* samples (no tunnelling through a ball during a fast
-                # sidestep).
-                rel = player_path[:, None, :, :] - ball_path[None, :, :, :]
-                r0 = rel[:, :, :-1, :]
-                seg = rel[:, :, 1:, :] - r0
-                seg_sq = np.einsum("...i,...i->...", seg, seg)
-                proj = -np.einsum("...i,...i->...", r0, seg) / np.maximum(seg_sq, 1e-18)
-                u = np.clip(proj, 0.0, 1.0)
-                closest = r0 + u[..., None] * seg
-                distances = np.linalg.norm(closest, axis=-1)  # (C, B+S, T)
-
-                valid = valid_interval[None, :, :]  # (1, B+S, T)
-                effective = distances - hit_radii[None, :, None]
-
-                # Hard death check: any interval whose minimum centre distance is
-                # inside a hazard's inflated collision radius disqualifies the
-                # candidate.
-                collision_samples = valid & (distances < hit_radii[None, :, None])
-                hard_collision = np.any(collision_samples, axis=(1, 2))
-
-                clearance_samples = np.where(valid, effective, np.inf)
-                min_clearance = np.min(clearance_samples, axis=(1, 2))
-
-                # Steep inverse-square clearance cost, exponentially discounted so
-                # imminent threats dominate far-away ones.
-                slack = np.maximum(effective, 1.0)
-                inv_sq = 1.0 / (slack * slack)
-                weights = np.exp(-cfg.threat_decay_per_s * times)  # (T,)
-                inv_sq = np.where(valid, inv_sq, 0.0)
-                threat_penalty = np.einsum("t,cbt->c", weights, inv_sq)
+            # Steep inverse-square clearance cost, exponentially discounted so
+            # imminent threats dominate far-away ones.
+            slack = np.maximum(effective, 1.0)
+            inv_sq = 1.0 / (slack * slack)
+            weights = np.exp(-cfg.threat_decay_per_s * times)  # (T,)
+            inv_sq = np.where(valid, inv_sq, 0.0)
+            threat_penalty = np.einsum("t,cbt->c", weights, inv_sq)
 
         # Wall / corner penalty, measured from the active field's edges (for
         # ranked half-field play the midline and the outer wall are the edges).
@@ -325,11 +369,340 @@ class Planner:
 
         scores = (
             -cfg.hard_penalty * hard_collision.astype(np.float64)
+            - cfg.hard_penalty * true_collision.astype(np.float64)
+            - severity_penalty
             - cfg.threat_weight * threat_penalty
             + center_reward
             + continuity_bonus
             - wall_penalty
         )
+        return (
+            scores,
+            hard_collision,
+            threat_penalty,
+            wall_penalty,
+            center_reward,
+            continuity_bonus,
+            hit_radii,
+            min_clearance,
+        )
+
+    def _escape_penalties(
+        self,
+        p: np.ndarray,
+        candidates: np.ndarray,
+        eval_indices: np.ndarray,
+        times: np.ndarray,
+        hazards: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> np.ndarray:
+        """2-ply future mobility penalty for ``eval_indices`` candidates.
+
+        Advances each candidate along the servo to a lookahead midpoint
+        ``t_mid`` and checks how many of 8 surrounding escape directions remain
+        in-bounds and collision-free over the rest of the horizon.
+        """
+
+        ball_path, valid_interval, _hit_radii, physical_radii = hazards
+        n_times = int(times.size)
+        target_mid = min(0.35, 0.5 * float(times[-1]))
+        k_mid = int(np.argmin(np.abs(times - target_mid)))
+        k_mid = max(1, min(n_times - 2, k_mid))
+        t_mid = float(times[k_mid])
+
+        sub_cands = candidates[eval_indices]
+        k_count = int(sub_cands.shape[0])
+        p_mid = player_positions_to_target(
+            p,
+            sub_cands,
+            np.array([t_mid], dtype=np.float64),
+            self.max_speed_px_s,
+            self.response_s,
+        )[:, 0, :]  # (K, 2)
+
+        r_esc = self.cfg.escape_probe_radius_px * self.geometry.scale
+        angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+        dirs = np.column_stack((np.cos(angles), np.sin(angles)))  # (8, 2)
+        probes = p_mid[:, None, :] + r_esc * dirs[None, :, :]  # (K, 8, 2)
+
+        lo_x = self.x0 + self.wall_pad
+        hi_x = self.x1 - self.wall_pad
+        lo_y = self.y0 + self.wall_pad
+        hi_y = self.y1 - self.wall_pad
+        in_bounds = (
+            (probes[:, :, 0] >= lo_x)
+            & (probes[:, :, 0] <= hi_x)
+            & (probes[:, :, 1] >= lo_y)
+            & (probes[:, :, 1] <= hi_y)
+        )  # (K, 8)
+
+        rem_times = np.concatenate(([0.0], times[k_mid + 1 :] - t_mid))
+        # Path from p_mid to each probe over the remaining horizon. (K*8, R+1, 2)
+        flat_starts = np.repeat(p_mid, 8, axis=0)
+        flat_probes = probes.reshape(k_count * 8, 2)
+        # ball_path index 0 is tau=0, so times[k_mid] sits at index k_mid + 1.
+        rem_ball = ball_path[:, k_mid + 1 :, :]  # (B, R+1, 2)
+        rem_valid = valid_interval[:, k_mid + 1 :]  # (B, R)
+        delta = flat_probes - flat_starts
+        dist = np.linalg.norm(delta, axis=1)
+        safe_dist = np.maximum(dist, 1e-12)
+        d_now = remaining_distance(dist, rem_times, self.max_speed_px_s, self.response_s)
+        frac = np.where(dist[:, None] > 1e-12, (dist[:, None] - d_now) / safe_dist[:, None], 0.0)
+        probe_paths = (
+            flat_starts[:, None, :] + delta[:, None, :] * frac[:, :, None]
+        )  # (K*8, R+1, 2)
+
+        rel = probe_paths[:, None, :, :] - rem_ball[None, :, :, :]
+        r0 = rel[:, :, :-1, :]
+        seg = rel[:, :, 1:, :] - r0
+        seg_sq = np.einsum("...i,...i->...", seg, seg)
+        proj = -np.einsum("...i,...i->...", r0, seg) / np.maximum(seg_sq, 1e-18)
+        u = np.clip(proj, 0.0, 1.0)
+        closest = r0 + u[..., None] * seg
+        distances = np.linalg.norm(closest, axis=-1)  # (K*8, B, R)
+
+        esc_radii = physical_radii + 0.5 * self.cfg.safety_margin_px
+        valid_r = rem_valid[None, :, :]
+        probe_hit = np.any(valid_r & (distances < esc_radii[None, :, None]), axis=(1, 2))
+        probe_hit = probe_hit.reshape(k_count, 8)
+        escape_ratio = np.mean(in_bounds & ~probe_hit, axis=1)  # (K,)
+        return self.cfg.escape_weight * (1.0 - escape_ratio)
+
+    def plan(
+        self,
+        player_pos: np.ndarray,
+        prediction: Prediction,
+        player_radius: float | None = None,
+        previous_direction: np.ndarray | None = None,
+        static_hazards: Sequence[tuple[float, float, float]] | None = None,
+    ) -> Plan:
+        p = np.asarray(player_pos, dtype=np.float64)
+        if p.shape != (2,):
+            raise ValueError(f"player_pos must have shape (2,), got {p.shape}")
+        r_player = self.player_radius if player_radius is None else float(player_radius)
+
+        candidates = self.build_candidates(p)
+        (
+            scores,
+            hard_collision,
+            threat_penalty,
+            wall_penalty,
+            center_reward,
+            continuity_bonus,
+            hit_radii,
+            min_clearance,
+        ) = self._score_candidates(
+            p,
+            candidates,
+            prediction,
+            r_player,
+            previous_direction,
+            static_hazards,
+        )
+        chosen = int(np.argmax(scores))
+        return Plan(
+            target=candidates[chosen].copy(),
+            score=float(scores[chosen]),
+            chosen_index=chosen,
+            candidates=candidates,
+            scores=scores,
+            hard_collision=hard_collision,
+            threat_penalty=threat_penalty,
+            wall_penalty=wall_penalty,
+            center_reward=center_reward,
+            continuity_bonus=continuity_bonus,
+            hit_radii=hit_radii,
+            min_clearance=min_clearance,
+        )
+
+    def refine_plan(
+        self,
+        player_pos: np.ndarray,
+        prediction: Prediction,
+        base_plan: Plan,
+        *,
+        player_radius: float | None = None,
+        previous_direction: np.ndarray | None = None,
+        previous_target: np.ndarray | None = None,
+        static_hazards: Sequence[tuple[float, float, float]] | None = None,
+    ) -> Plan:
+        """Refine ``base_plan`` with local precision rings, hysteresis and 2-ply lookahead.
+
+        Extra candidates are always appended after ``base_plan.candidates`` so
+        index 0 stays the stay candidate and ``plan.target == plan.candidates[chosen]``.
+        """
+
+        cfg = self.cfg
+        p = np.asarray(player_pos, dtype=np.float64)
+        if p.shape != (2,):
+            raise ValueError(f"player_pos must have shape (2,), got {p.shape}")
+        r_player = self.player_radius if player_radius is None else float(player_radius)
+        scale = float(self.geometry.scale)
+
+        lo = np.array([self.x0 + self.wall_pad, self.y0 + self.wall_pad], dtype=np.float64)
+        hi = np.array([self.x1 - self.wall_pad, self.y1 - self.wall_pad], dtype=np.float64)
+        center = np.clip(
+            np.array([(self.x0 + self.x1) * 0.5, (self.y0 + self.y1) * 0.5], dtype=np.float64),
+            lo,
+            hi,
+        )
+
+        has_static = bool(static_hazards)
+        has_threats = bool(prediction.n_balls > 0 or has_static)
+
+        if not has_threats:
+            if (
+                base_plan.chosen_index == 0
+                and previous_target is None
+                and float(np.linalg.norm(p - center)) <= 12.0 * scale
+            ):
+                return base_plan
+            extras_list: list[np.ndarray] = [center]
+            prev_idx_in_extras: int | None = None
+            if previous_target is not None:
+                prev_c = np.clip(np.asarray(previous_target, dtype=np.float64), lo, hi)
+                prev_idx_in_extras = len(extras_list)
+                extras_list.append(prev_c)
+            extras = np.asarray(extras_list, dtype=np.float64)
+            (
+                e_scores,
+                e_hard,
+                e_threat,
+                e_wall,
+                e_center,
+                e_cont,
+                hit_radii,
+                e_clr,
+            ) = self._score_candidates(
+                p,
+                extras,
+                prediction,
+                r_player,
+                previous_direction,
+                static_hazards,
+            )
+            if prev_idx_in_extras is not None and cfg.target_hysteresis > 0.0:
+                e_scores[prev_idx_in_extras] += cfg.target_hysteresis
+            candidates = np.concatenate([base_plan.candidates, extras], axis=0)
+            scores = np.concatenate([base_plan.scores, e_scores], axis=0)
+            hard_collision = np.concatenate([base_plan.hard_collision, e_hard], axis=0)
+            threat_penalty = np.concatenate([base_plan.threat_penalty, e_threat], axis=0)
+            wall_penalty = np.concatenate([base_plan.wall_penalty, e_wall], axis=0)
+            center_reward = np.concatenate([base_plan.center_reward, e_center], axis=0)
+            continuity_bonus = np.concatenate([base_plan.continuity_bonus, e_cont], axis=0)
+            min_clearance = np.concatenate([base_plan.min_clearance, e_clr], axis=0)
+            chosen = int(np.argmax(scores))
+            return Plan(
+                target=candidates[chosen].copy(),
+                score=float(scores[chosen]),
+                chosen_index=chosen,
+                candidates=candidates,
+                scores=scores,
+                hard_collision=hard_collision,
+                threat_penalty=threat_penalty,
+                wall_penalty=wall_penalty,
+                center_reward=center_reward,
+                continuity_bonus=continuity_bonus,
+                hit_radii=hit_radii,
+                min_clearance=min_clearance,
+            )
+
+        # Active-threat path.
+        base_chosen = base_plan.chosen_index
+        extras_list = []
+        prev_idx_in_extras = None
+        if previous_target is not None:
+            prev_c = np.clip(np.asarray(previous_target, dtype=np.float64), lo, hi)
+            prev_idx_in_extras = len(extras_list)
+            extras_list.append(prev_c)
+
+        tight_threshold = cfg.refine_tight_clearance_px * scale
+        if (
+            bool(base_plan.hard_collision[base_chosen])
+            or float(base_plan.min_clearance[base_chosen]) < tight_threshold
+        ):
+            angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+            unit = np.column_stack((np.cos(angles), np.sin(angles)))
+            for rad in (10.0 * scale, 22.0 * scale):
+                ring = np.clip(base_plan.target[None, :] + rad * unit, lo, hi)
+                extras_list.extend(ring)
+
+        if float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale:
+            extras_list.append(center)
+
+        times = np.asarray(prediction.times, dtype=np.float64)
+        hazards = self._build_hazards(prediction, r_player, static_hazards)
+
+        if extras_list:
+            extras = np.asarray(extras_list, dtype=np.float64)
+            (
+                e_scores,
+                e_hard,
+                e_threat,
+                e_wall,
+                e_center,
+                e_cont,
+                hit_radii,
+                e_clr,
+            ) = self._score_candidates(
+                p,
+                extras,
+                prediction,
+                r_player,
+                previous_direction,
+                static_hazards,
+                hazards=hazards,
+            )
+            if (
+                prev_idx_in_extras is not None
+                and cfg.target_hysteresis > 0.0
+                and not bool(e_hard[prev_idx_in_extras])
+                and float(e_clr[prev_idx_in_extras]) >= 6.0
+            ):
+                e_scores[prev_idx_in_extras] += cfg.target_hysteresis
+            candidates = np.concatenate([base_plan.candidates, extras], axis=0)
+            scores = np.concatenate([base_plan.scores, e_scores], axis=0)
+            hard_collision = np.concatenate([base_plan.hard_collision, e_hard], axis=0)
+            threat_penalty = np.concatenate([base_plan.threat_penalty, e_threat], axis=0)
+            wall_penalty = np.concatenate([base_plan.wall_penalty, e_wall], axis=0)
+            center_reward = np.concatenate([base_plan.center_reward, e_center], axis=0)
+            continuity_bonus = np.concatenate([base_plan.continuity_bonus, e_cont], axis=0)
+            min_clearance = np.concatenate([base_plan.min_clearance, e_clr], axis=0)
+        else:
+            candidates = base_plan.candidates.copy()
+            scores = base_plan.scores.copy()
+            hard_collision = base_plan.hard_collision.copy()
+            threat_penalty = base_plan.threat_penalty.copy()
+            wall_penalty = base_plan.wall_penalty.copy()
+            center_reward = base_plan.center_reward.copy()
+            continuity_bonus = base_plan.continuity_bonus.copy()
+            hit_radii = base_plan.hit_radii.copy()
+            min_clearance = base_plan.min_clearance.copy()
+
+        # 2-ply escape-space lookahead when multiple hazards can trap the player.
+        if (
+            cfg.escape_weight > 0.0
+            and hazards is not None
+            and (prediction.n_balls >= 2 or (prediction.n_balls >= 1 and has_static))
+            and times.size >= 3
+        ):
+            safe_idx = np.flatnonzero(~hard_collision)
+            pool = safe_idx if safe_idx.size > 0 else np.arange(candidates.shape[0])
+            order = pool[np.argsort(scores[pool])[::-1]]
+            best_score = float(scores[order[0]])
+            # Evaluate at least top 10, expanding up to 16 for any candidate
+            # within escape_weight so an unevaluated candidate cannot overtake
+            # a penalized better candidate.
+            within = int(np.sum(scores[order] >= best_score - cfg.escape_weight))
+            k = min(order.size, max(min(10, order.size), min(16, within)))
+            eval_idx = order[:k]
+            esc_pen = self._escape_penalties(p, candidates, eval_idx, times, hazards)
+            scores[eval_idx] -= esc_pen
+            # Ensure unevaluated pool members cannot overtake an evaluated one
+            # solely because they skipped the escape check.
+            if k < order.size:
+                uneval = order[k:]
+                scores[uneval] = np.minimum(scores[uneval], float(np.min(scores[eval_idx])) - 1e-6)
+
         chosen = int(np.argmax(scores))
         return Plan(
             target=candidates[chosen].copy(),

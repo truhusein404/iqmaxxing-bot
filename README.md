@@ -125,11 +125,11 @@ and validated at startup. Key settings:
 | `vision` | `red_mode`, `red_min_r*`, `white_min` | `"bgr"`, 165/55/55, 225 | Hazard and player color thresholds |
 | `vision` | `split_merged_blobs` | `true` | Split overlapping red balls via distance-transform peaks |
 | `vision` | `detect_telegraphs`, `telegraph_*` | `false`, 110/30/30, 40, 0.55 | Opt-in faint hollow warning-ring detection (avoids spawn bursts) |
-| `tracking` | `gate_px_at_60fps`, `velocity_ema_alpha` | 65, 0.4 | Association gate and velocity smoothing |
-| `prediction` | `horizon_s`, `step_s`, `bounce_mode` | 0.85, 0.05, `"despawn"` | Look-ahead length, resolution, full-arena wall behavior |
-| `planner` | `safety_margin_px` | 10 | Extra clearance added to player + hazard radius |
+| `tracking` | `gate_px_at_60fps`, `velocity_ema_alpha`, `bounce_snap_speed_px_s` | 65, 0.4, 100 | Association gate, time-normalized velocity smoothing, bounce snap |
+| `prediction` | `horizon_s`, `step_s`, `bounce_mode`, `latency_lead_s` | 0.85, 0.05, `"despawn"`, 0.0 | Look-ahead length, resolution, wall behavior, latency lead |
+| `planner` | `safety_margin_px`, `target_hysteresis`, `escape_weight` | 10, 0.20, 6.0 | Clearance buffer, target commitment, 2-ply escape-space penalty |
 | `actuation` | `max_speed_px_s`, `response_s` | 650, 0.045 | Cursor speed cap and servo response (shared with planner) |
-| `humanize` | `enabled`, `jitter_px` | `true`, 1.25 | Small cursor motion variation |
+| `humanize` | `enabled`, `jitter_px`, `inertia_s`, `arc_strength` | `true`, 1.25, 0.020, 0.08 | Smooth OU jitter, momentum, arcs, urgency-adaptive pacing |
 | `capture` | `backend`, `target_fps` | `"auto"`, 240 | DXcam → BetterCam → mss fallback and capture rate |
 
 Radii scale automatically from the calibrated arena width (reference 660×540).
@@ -141,12 +141,18 @@ Each frame goes through a vectorized NumPy/OpenCV pipeline:
 1. **Capture** the calibrated crop with DXcam (BetterCam, then mss as fallback).
 2. **Vision** finds red balls (with optional merged-blob splitting), optional
    faint-red telegraph rings, and the white player dot inside the active ROI.
-3. **Tracking** matches detections with Hungarian assignment, maintains an EMA
-   velocity, and drops tracks after 3 missed frames.
-4. **Prediction** projects constant-velocity paths 0.85 s ahead in 0.05 s steps.
-5. **Planning** scores 63 candidate positions using the same damped, speed-capped
-   servo as actuation, avoiding both moving hazards and static telegraph zones.
-6. **Actuation** moves the cursor with Win32 `SendInput` and checks hotkeys every frame.
+3. **Tracking** matches detections using constant-velocity predicted Hungarian
+   assignment with a radius tie-breaker, maintains a time-normalized EMA
+   velocity with instant wall-bounce reversal snapping, and drops tracks after
+   3 missed frames.
+4. **Prediction** advances occluded tracks, applies optional latency lead, and
+   projects constant-velocity paths 0.85 s ahead in 0.05 s steps.
+5. **Planning** scores 63 candidate positions with two-tier collision checks,
+   then refines tight gaps with local precision rings, target commitment
+   hysteresis, and 2-ply escape-space lookahead.
+6. **Actuation** moves the cursor with urgency-adaptive pacing, neuromuscular
+   velocity smoothing, subtle wrist arcs, and sub-pixel tracking via Win32
+   `SendInput`, checking hotkeys every frame.
 
 ## Limitations
 

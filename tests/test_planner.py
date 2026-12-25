@@ -650,3 +650,107 @@ def test_planner_avoids_static_telegraph_hazards_with_no_moving_balls() -> None:
     assert plan.chosen_index != right_idx
     assert plan.target[0] < player[0]
     assert plan.hit_radii.shape == (1,)
+
+
+def test_two_tier_collision_prefers_margin_graze_over_physical_hit() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(20.0,),
+        ring_angles=(4,),
+        safety_margin_px=12.0,
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+    )
+    planner = Planner(cfg, g, actuation=ActuationSettings(max_speed_px_s=1e9, response_s=0.0))
+    player = np.array([330.0, 270.0])
+    # Ball starts 50 px below and moves straight through (330, 270) at t=0.10.
+    # Physical hit radius = 6 + 12 = 18; inflated hit radius = 30.
+    # Staying at (330, 270) suffers a true physical hit (dist 0 < 18), while
+    # stepping sideways to (350, 270) or (310, 270) only grazes the safety
+    # margin (18 <= 20 < 30).
+    ball = track(330.0, 320.0, vx=0.0, vy=-500.0)
+    pred = predict([ball], horizon=0.1, step=0.05)
+    plan = planner.plan(player, pred)
+    assert plan.hard_collision.all()
+    assert plan.chosen_index != 0
+    assert plan.scores[plan.chosen_index] > plan.scores[0] + 0.5 * cfg.hard_penalty
+
+
+def test_refine_plan_threads_tight_gap_with_precision_ring() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(25.0, 65.0),
+        ring_angles=(8, 8),
+        safety_margin_px=10.0,
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+        refine_tight_clearance_px=80.0,
+        escape_weight=0.0,
+    )
+    planner = Planner(cfg, g)
+    player = np.array([330.0, 270.0])
+    # Two balls flanking the right corridor so refinement adds precision points.
+    balls = [
+        track(380.0, 230.0, track_id=1),
+        track(380.0, 310.0, track_id=2),
+    ]
+    pred = predict(balls, horizon=0.2, step=0.05)
+    base = planner.plan(player, pred)
+    refined = planner.refine_plan(player, pred, base)
+    assert refined.candidates.shape[0] > base.candidates.shape[0]
+    assert refined.score >= base.score - 1e-9
+    np.testing.assert_allclose(refined.target, refined.candidates[refined.chosen_index])
+
+
+def test_refine_plan_hysteresis_sticks_when_safe_and_breaks_when_threatened() -> None:
+    g = geometry()
+    cfg = PlanningSettings(target_hysteresis=0.25, escape_weight=0.0)
+    planner = Planner(cfg, g)
+    player = np.array([330.0, 270.0])
+    prev_target = np.array([342.0, 270.0])
+
+    # Calm frame: hysteresis keeps the safe previous target.
+    empty = empty_prediction()
+    base = planner.plan(player, empty)
+    refined = planner.refine_plan(player, empty, base, previous_target=prev_target)
+    np.testing.assert_allclose(refined.target, prev_target)
+
+    # Threat sitting just past prev_target (35 px from player > R_hit=28,
+    # 23 px from prev_target < R_hit=28): staying/escaping left is safe while
+    # hysteresis MUST NOT hold the threatened prev_target.
+    threat = predict([track(365.0, 270.0)], horizon=0.3, step=0.05)
+    base_t = planner.plan(player, threat)
+    refined_t = planner.refine_plan(player, threat, base_t, previous_target=prev_target)
+    assert not refined_t.hard_collision[refined_t.chosen_index]
+    assert np.linalg.norm(refined_t.target - prev_target) > 10.0
+
+
+def test_refine_plan_escape_lookahead_avoids_trapped_corner_pocket() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(40.0, 90.0),
+        ring_angles=(8, 12),
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+        threat_weight=0.1,
+        escape_weight=12.0,
+        escape_probe_radius_px=40.0,
+    )
+    planner = Planner(cfg, g)
+    # Player near top-left wall; staying or drifting deeper into corner leaves
+    # fewer open escape probes than moving right/down toward open space.
+    player = np.array([45.0, 45.0])
+    balls = [
+        track(130.0, 30.0, vx=-10.0, vy=0.0, track_id=1),
+        track(30.0, 130.0, vx=0.0, vy=-10.0, track_id=2),
+    ]
+    pred = predict(balls, horizon=0.85, step=0.05)
+    base = planner.plan(player, pred)
+    refined = planner.refine_plan(player, pred, base)
+    # Escape lookahead should prefer moving farther from the corner than the
+    # tight corner pocket.
+    assert np.linalg.norm(refined.target) > 65.0
+    assert not refined.hard_collision[refined.chosen_index]

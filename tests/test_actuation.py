@@ -198,3 +198,58 @@ def test_humanizer_dt_is_clamped_for_huge_stutters() -> None:
     # dt is clamped to 0.1 s, so the offset cannot teleport beyond roughly
     # jitter_px*3 standard deviations (plus previous state decay ~0.57).
     assert np.abs(tgt).max() < 15.0
+
+
+def test_humanizer_urgency_suppresses_jitter_and_boosts_response() -> None:
+    cfg = HumanizeSettings(
+        enabled=True,
+        jitter_px=3.0,
+        speed_variation=0.0,
+        response_variation=0.0,
+        calm_speed_scale=0.78,
+        panic_speed_scale=1.25,
+        panic_response_scale=0.78,
+    )
+    calm = Humanizer(cfg, seed=42)
+    panic = Humanizer(cfg, seed=42)
+    target = np.array([300.0, 200.0])
+
+    calm_devs: list[float] = []
+    panic_devs: list[float] = []
+    for _ in range(100):
+        tc, sc, rc = calm.modulate(target, 650.0, 0.045, 1.0 / 60.0, urgency=0.0)
+        tp, sp, rp = panic.modulate(target, 650.0, 0.045, 1.0 / 60.0, urgency=1.0)
+        assert sc == pytest.approx(650.0 * 0.78)
+        assert sp == pytest.approx(650.0 * 1.25)
+        assert rc > 0.045
+        assert rp == pytest.approx(0.045 * 0.78)
+        calm_devs.append(float(np.linalg.norm(tc - target)))
+        panic_devs.append(float(np.linalg.norm(tp - target)))
+
+    assert np.mean(panic_devs) < np.mean(calm_devs) * 0.25
+
+
+def test_humanizer_step_cursor_curves_when_calm_and_snaps_when_urgent() -> None:
+    cfg = HumanizeSettings(enabled=True, inertia_s=0.025, arc_strength=0.15)
+    calm = Humanizer(cfg, seed=7)
+    calm.modulate(np.array([0.0, 0.0]), 650.0, 0.045, 0.0, urgency=0.0)
+    calm._arc_bias = 1.0
+
+    panic = Humanizer(cfg, seed=7)
+    panic.modulate(np.array([0.0, 0.0]), 650.0, 0.045, 0.0, urgency=1.0)
+    panic._arc_bias = 1.0
+
+    pos_c = np.array([100.0, 200.0])
+    pos_p = np.array([100.0, 200.0])
+    goal = np.array([300.0, 200.0])
+    max_lat_calm = 0.0
+    max_lat_panic = 0.0
+    for _ in range(40):
+        pos_c = calm.step_cursor(pos_c, goal, 1.0 / 120.0, 650.0, 0.045, urgency=0.0)
+        pos_p = panic.step_cursor(pos_p, goal, 1.0 / 120.0, 650.0, 0.045, urgency=1.0)
+        max_lat_calm = max(max_lat_calm, abs(float(pos_c[1] - 200.0)))
+        max_lat_panic = max(max_lat_panic, abs(float(pos_p[1] - 200.0)))
+
+    assert max_lat_calm > 1.0
+    assert max_lat_panic < 1e-6
+    assert pos_p[0] > pos_c[0]

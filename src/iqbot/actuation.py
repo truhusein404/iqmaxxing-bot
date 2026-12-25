@@ -208,13 +208,18 @@ class Humanizer:
     def __init__(self, cfg: HumanizeSettings, seed: int | None = None) -> None:
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
+        self._arc_rng = np.random.default_rng(None if seed is None else seed + 1_000_003)
         self._offset = np.zeros((2,), dtype=np.float64)
+        self._velocity = np.zeros((2,), dtype=np.float64)
+        self._arc_bias = 0.0
         self._speed_mult = 1.0
         self._response_mult = 1.0
         self._time_to_refresh = 0.0
 
     def reset(self) -> None:
         self._offset[:] = 0.0
+        self._velocity[:] = 0.0
+        self._arc_bias = 0.0
         self._speed_mult = 1.0
         self._response_mult = 1.0
         self._time_to_refresh = 0.0
@@ -225,6 +230,7 @@ class Humanizer:
         self._response_mult = 1.0 + float(
             self.rng.uniform(-cfg.response_variation, cfg.response_variation)
         )
+        self._arc_bias = float(self._arc_rng.uniform(-1.0, 1.0))
         self._time_to_refresh = cfg.update_s
 
     def modulate(
@@ -233,8 +239,15 @@ class Humanizer:
         base_speed: float,
         base_response: float,
         dt: float,
+        *,
+        urgency: float | None = None,
     ) -> tuple[np.ndarray, float, float]:
-        """Return (jittered target, speed limit px/s, response time s)."""
+        """Return (jittered target, speed limit px/s, response time s).
+
+        When ``urgency`` in ``[0, 1]`` is provided, calm frames relax speed
+        and add soft drift while urgent frames suppress jitter and unlock
+        reflex flick headroom with a tighter response time.
+        """
 
         tgt = np.asarray(target, dtype=np.float64).copy()
         if not self.cfg.enabled:
@@ -248,6 +261,97 @@ class Humanizer:
         self._time_to_refresh -= dt
         if self._time_to_refresh <= 0.0:
             self._refresh_motion()
-        speed = base_speed * self._speed_mult
-        response = base_response * self._response_mult
-        return tgt + self._offset, float(speed), float(response)
+
+        if urgency is None:
+            speed = base_speed * self._speed_mult
+            response = base_response * self._response_mult
+            return tgt + self._offset, float(speed), float(response)
+
+        u = float(min(max(urgency, 0.0), 1.0))
+        jitter_scale = 1.0 - 0.85 * u
+        if u <= 0.5:
+            t = u * 2.0
+            speed_scale = cfg.calm_speed_scale + (1.0 - cfg.calm_speed_scale) * t
+            resp_scale = 1.15 + (1.0 - 1.15) * t
+        else:
+            t = (u - 0.5) * 2.0
+            speed_scale = 1.0 + (cfg.panic_speed_scale - 1.0) * t
+            resp_scale = 1.0 + (cfg.panic_response_scale - 1.0) * t
+
+        speed = base_speed * self._speed_mult * speed_scale
+        response = base_response * self._response_mult * resp_scale
+        return tgt + self._offset * jitter_scale, float(speed), float(response)
+
+    def step_cursor(
+        self,
+        current: np.ndarray | tuple[float, float],
+        target: np.ndarray | tuple[float, float],
+        dt: float,
+        max_speed_px_s: float,
+        response_s: float,
+        *,
+        urgency: float = 0.0,
+    ) -> np.ndarray:
+        """Advance the cursor with neuromuscular velocity momentum and wrist arcs.
+
+        Falls back to :func:`damped_step` when humanization or inertia is
+        disabled.  Urgency tightens turn inertia and suppresses arc curvature
+        so emergency dodges snap cleanly while calm sweeps stay fluid.
+        """
+
+        if not self.cfg.enabled or self.cfg.inertia_s <= 0.0:
+            return damped_step(current, target, dt, max_speed_px_s, response_s)
+
+        cur = np.asarray(current, dtype=np.float64)
+        tgt = np.asarray(target, dtype=np.float64)
+        dt = float(dt)
+        if dt <= 0.0 or max_speed_px_s <= 0.0:
+            return cur.copy()
+
+        delta = tgt - cur
+        dist = float(math.hypot(float(delta[0]), float(delta[1])))
+        if dist <= 1e-9:
+            u = float(min(max(urgency, 0.0), 1.0))
+            tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.6 * u))
+            decay = math.exp(-min(dt, 0.1) / tau)
+            self._velocity *= decay
+            return cur.copy()
+
+        u = float(min(max(urgency, 0.0), 1.0))
+        if response_s > 0.0:
+            v_mag = min(dist / max(float(response_s), 1e-4), float(max_speed_px_s))
+        else:
+            v_mag = min(dist / max(dt, 1e-4), float(max_speed_px_s))
+
+        # Soft idle settling when calm and close to target.
+        if u < 0.25 and self.cfg.idle_settle_px > 0.0 and dist < self.cfg.idle_settle_px:
+            calm_blend = 1.0 - (u / 0.25)
+            settle = 0.35 + 0.65 * (dist / self.cfg.idle_settle_px)
+            v_mag *= 1.0 - calm_blend * (1.0 - settle)
+
+        dir_u = delta / dist
+        if dist > 18.0 and self.cfg.arc_strength > 0.0 and u < 0.85:
+            perp = np.array([-dir_u[1], dir_u[0]], dtype=np.float64)
+            arc = (
+                self._arc_bias * self.cfg.arc_strength * (1.0 - u) * min(1.0, (dist - 18.0) / 80.0)
+            )
+            curved = dir_u + perp * arc
+            c_norm = float(math.hypot(float(curved[0]), float(curved[1])))
+            if c_norm > 1e-9:
+                dir_u = curved / c_norm
+
+        desired_vel = dir_u * v_mag
+        tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.6 * u))
+        blend = -math.expm1(-min(dt, 0.1) / tau)
+        self._velocity = self._velocity + (desired_vel - self._velocity) * blend
+
+        vel_norm = float(math.hypot(float(self._velocity[0]), float(self._velocity[1])))
+        if vel_norm > max_speed_px_s and vel_norm > 1e-12:
+            self._velocity *= float(max_speed_px_s) / vel_norm
+
+        step = self._velocity * dt
+        step_norm = float(math.hypot(float(step[0]), float(step[1])))
+        if dist < 3.0 and step_norm >= dist and float(np.dot(step, delta)) > 0.0:
+            self._velocity *= 0.3
+            return tgt.copy()
+        return cur + step

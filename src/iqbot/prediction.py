@@ -117,6 +117,8 @@ class BallPredictor:
         ball_radius: float,
         *,
         playfield: Playfield | None = None,
+        now: float | None = None,
+        lead_s: float | None = None,
     ) -> Prediction:
         """Predict hazard paths.
 
@@ -126,6 +128,12 @@ class BallPredictor:
         used regardless of ``bounce_mode``: hazards reflect only at the active
         right edge (``playfield.x1 - r``) and despawn once they pass
         ``playfield.despawn_margin`` beyond the active left/top/bottom edges.
+
+        When ``now`` is supplied, confirmed tracks with missed frames are
+        advanced by ``now - track.last_time`` (clamped to 0.15 s) before
+        ``tau = 0``.  ``lead_s`` (default ``cfg.latency_lead_s``) projects
+        every confirmed track forward by an additional capture/render latency
+        lead time.
         """
 
         n_balls = len(tracks)
@@ -147,7 +155,6 @@ class BallPredictor:
         confirmed = np.array([t.confirmed for t in tracks], dtype=bool)
         ids = np.array([t.track_id for t in tracks], dtype=np.int64)
         cur = np.array([[t.x, t.y] for t in tracks], dtype=np.float64)
-        starts = cur.copy()
         vel = np.array([[t.vx, t.vy] for t in tracks], dtype=np.float64)
         # A one-frame-old ball has no trustworthy direction yet: hold it still
         # and let the planner inflate its safety margin until frame two.
@@ -158,8 +165,6 @@ class BallPredictor:
         # Per-ball effective radius: giant balls are larger than the standard
         # R_ball and therefore bounce/despawn slightly earlier near the walls.
         margin = np.maximum(float(ball_radius), radii)
-        alive = np.ones((n_balls,), dtype=bool)
-        prev_tau = 0.0
 
         if half:
             assert playfield is not None
@@ -168,6 +173,28 @@ class BallPredictor:
             # The game despawns half-field hazards a fixed BALL_RADIUS + 40 px
             # beyond the active field, not at a radius-dependent margin.
             despawn = max(float(playfield.despawn_margin), 0.0)
+
+        # Advance confirmed tracks across missed-frame occlusion and/or latency lead.
+        eff_lead = max(0.0, self.cfg.latency_lead_s if lead_s is None else float(lead_s))
+        dt0 = np.zeros((n_balls,), dtype=np.float64)
+        for i, tr in enumerate(tracks):
+            if not confirmed[i]:
+                continue
+            extra = eff_lead
+            if now is not None and tr.misses > 0:
+                extra += min(max(0.0, float(now) - tr.last_time), 0.15)
+            dt0[i] = extra
+        if np.any(dt0 > 0.0):
+            cur += vel * dt0[:, None]
+            if half:
+                _reflect_high(cur[:, 0], vel[:, 0], x1 - margin)
+            elif bounce:
+                _reflect_axis(cur[:, 0], vel[:, 0], margin, arena_width - margin)
+                _reflect_axis(cur[:, 1], vel[:, 1], margin, arena_height - margin)
+
+        starts = cur.copy()
+        alive = np.ones((n_balls,), dtype=bool)
+        prev_tau = 0.0
 
         for k, tau in enumerate(self.times):
             dt = float(tau - prev_tau)

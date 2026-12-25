@@ -180,3 +180,65 @@ def test_greedy_assignment_fallback_is_gated_and_one_to_one() -> None:
     )
     pairs = sorted(_greedy_assignment(cost))
     assert pairs == [(0, 1), (1, 0)]
+
+
+def test_predicted_matching_preserves_ids_for_crossing_balls() -> None:
+    tracker = BallTracker(TrackingSettings(gate_px_at_60fps=65.0))
+    # Ball 1 moves right from x=90 toward x=100; Ball 2 moves left from x=110 toward x=100.
+    tracker.update([blob(90, 100), blob(110, 100)], 1.0)
+    tracker.update([blob(98, 100), blob(102, 100)], 1.0 + DT60)  # +480 and -480 px/s
+    # On frame 3 they cross past each other: Ball 1 -> x=106, Ball 2 -> x=94.
+    tracks = tracker.update([blob(94, 100), blob(106, 100)], 1.0 + 2 * DT60)
+    by_id = {t.track_id: t for t in tracks}
+    assert by_id[1].x == pytest.approx(106.0)
+    assert by_id[1].vx > 0.0
+    assert by_id[2].x == pytest.approx(94.0)
+    assert by_id[2].vx < 0.0
+
+
+def test_radius_tie_breaker_keeps_normal_and_giant_ball_ids() -> None:
+    tracker = BallTracker(TrackingSettings())
+    tracker.update([blob(100, 100, radius=12.0), blob(100, 100, radius=24.0)], 1.0)
+    # Next frame both appear at identical position in swapped order.
+    tracks = tracker.update([blob(100, 100, radius=24.0), blob(100, 100, radius=12.0)], 1.0 + DT60)
+    by_id = {t.track_id: t for t in tracks}
+    assert by_id[1].radius == pytest.approx(12.0)
+    assert by_id[2].radius == pytest.approx(24.0)
+
+
+def test_wall_bounce_velocity_snaps_independently_per_axis() -> None:
+    tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=100.0))
+    tracker.update([blob(630, 100)], 1.0)
+    # Moving right at +480 px/s, down at +120 px/s.
+    tracker.update([blob(638, 102)], 1.0 + DT60)
+    # Reverses on X (-480 px/s) after hitting right wall; Y keeps +120 px/s.
+    tracks = tracker.update([blob(630, 104)], 1.0 + 2 * DT60)
+    assert tracks[0].vx == pytest.approx(-480.0)
+    assert tracks[0].vy == pytest.approx(120.0)
+
+    # Now reverse on Y as well (-300 px/s) while X continues left (-480 px/s).
+    tracks = tracker.update([blob(622, 99)], 1.0 + 3 * DT60)
+    assert tracks[0].vx == pytest.approx(-480.0)
+    assert tracks[0].vy == pytest.approx(-300.0)
+
+
+def test_time_normalized_ema_matches_across_60_and_240_fps() -> None:
+    def step_velocity(fps: int) -> float:
+        tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=0.0))
+        dt = 1.0 / fps
+        tracker.update([blob(0.0, 0.0)], 0.0)
+        tracker.update([blob(100.0 * dt, 0.0)], dt)  # seeded at 100 px/s
+        t = dt
+        x = 100.0 * dt
+        # Run 1/60 s of constant 200 px/s observations.
+        steps = max(1, round(fps / 60))
+        for _ in range(steps):
+            t += dt
+            x += 200.0 * dt
+            tracks = tracker.update([blob(x, 0.0)], t)
+        return tracks[0].vx
+
+    v60 = step_velocity(60)
+    v240 = step_velocity(240)
+    assert v60 == pytest.approx(140.0, abs=1e-6)
+    assert v240 == pytest.approx(v60, abs=2.0)

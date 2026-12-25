@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 - 2026-12-26
+
+### Added
+- **Smarter planning (`Planner.refine_plan`)**:
+  - Two-tier collision scoring separating safety-margin grazes from true physical collisions, plus penetration-depth and time-to-impact tie-breaking when every candidate collides.
+  - Local precision refinement rings around tight/colliding plans for gap threading.
+  - Target commitment hysteresis (`[planner].target_hysteresis`) to prevent frame-to-frame twitching when a previous target remains safe.
+  - 2-ply future-mobility / escape-space lookahead (`[planner].escape_weight`, `escape_probe_radius_px`) to avoid boxing yourself into pincers or walls.
+- **More accurate tracking & prediction**:
+  - Constant-velocity predicted Hungarian matching with a radius-similarity tie-breaker so crossing normal and giant balls keep their IDs.
+  - Time-normalized velocity EMA (identical smoothing across 60/120/240 FPS) with instant axis-reversal snap on wall bounces (`[tracking].bounce_snap_speed_px_s`).
+  - Missed-frame occlusion advancement (`BallPredictor.predict(..., now=...)`) and optional capture/render latency lead (`[prediction].latency_lead_s`).
+  - Sub-pixel cursor accumulator in `BotLoop` that eliminates stalling near targets at 240 FPS while resyncing if the cursor moves externally.
+- **More human-like motion (`Humanizer.step_cursor`)**:
+  - Neuromuscular velocity momentum (`[humanize].inertia_s`) for smooth acceleration and rounded turns.
+  - Subtle curved wrist arcs on calm sweeps (`[humanize].arc_strength`), automatically straightened under urgency.
+  - Urgency-adaptive pacing (`calm_speed_scale`, `panic_speed_scale`, `panic_response_scale`), automatic jitter suppression under danger, and soft idle settling (`idle_settle_px`).
+
+### Changed
+- `vision.extract_frame` reuses the computed red mask for telegraph extraction (`solid_mask`), avoiding duplicate full-frame masking when `detect_telegraphs` is enabled.
+
 ## 0.3.0 - 2026-12-25
 
 ### Added

@@ -50,11 +50,13 @@ velocity_ema_alpha = 0.4
 radius_ema_alpha = 0.35
 reset_gap_s = 0.15              # restart tracking after a stutter this long
 uncertain_margin_px = 14.0      # extra hit buffer until frame 2 confirms velocity
+bounce_snap_speed_px_s = 100.0  # snap velocity on instant wall-bounce reversals (0 disables)
 
 [prediction]
 horizon_s = 0.85
 step_s = 0.05
 bounce_mode = "despawn"         # "despawn" (normal mode) or "bounce" (BANDE)
+latency_lead_s = 0.0            # optional forward lead for capture/render latency
 
 [playfield]
 # Which part of the calibrated 660x540 canvas is your active arena:
@@ -80,6 +82,10 @@ wall_penalty_weight = 8.0
 corner_penalty_multiplier = 2.0
 center_weight = 0.6
 continuity_weight = 0.25
+target_hysteresis = 0.20        # stick with safe previous target to stop twitching
+escape_weight = 6.0             # 2-ply penalty for boxed-in/trapped candidates
+escape_probe_radius_px = 38.0   # escape probe radius around future midpoint
+refine_tight_clearance_px = 55.0 # run precision polish ring below this clearance
 # NOTE: the planner simulates the player with the [actuation] servo limits
 # below, so planned paths match real cursor motion at every frame rate.
 
@@ -97,6 +103,12 @@ jitter_correlation_s = 0.18
 speed_variation = 0.06          # +/- 6% speed cap
 response_variation = 0.10       # +/- 10% response time
 update_s = 0.25
+inertia_s = 0.020               # neuromuscular velocity smoothing (0 disables)
+arc_strength = 0.08             # subtle curved wrist arc on calm sweeps
+calm_speed_scale = 0.78         # relaxed pacing when safe
+panic_speed_scale = 1.25        # emergency reflex flick headroom
+panic_response_scale = 0.78     # tighter response time under danger
+idle_settle_px = 5.0            # soft settling near target when calm
 
 [capture]
 backend = "auto"                # "auto" -> DXcam, BetterCam, mss

@@ -304,7 +304,12 @@ def extract_blobs(
     return blobs
 
 
-def telegraph_mask(frame: np.ndarray, cfg: VisionSettings) -> np.ndarray:
+def telegraph_mask(
+    frame: np.ndarray,
+    cfg: VisionSettings,
+    *,
+    solid_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """Faint-red telegraph mask excluding solid coral-red hazard balls."""
 
     _check_frame(frame)
@@ -317,7 +322,7 @@ def telegraph_mask(frame: np.ndarray, cfg: VisionSettings) -> np.ndarray:
         & ((r16 - g.astype(np.int16)) > int(cfg.telegraph_min_r_minus_g))
         & ((r16 - b.astype(np.int16)) > int(cfg.telegraph_min_r_minus_b))
     )
-    solid = red_mask(frame, cfg) > 0
+    solid = (red_mask(frame, cfg) if solid_mask is None else solid_mask) > 0
     return (faint & ~solid).astype(np.uint8)
 
 
@@ -326,6 +331,8 @@ def extract_telegraphs(
     cfg: VisionSettings,
     expected_ball_radius: float,
     bounds: tuple[int, int, int, int] | None = None,
+    *,
+    solid_mask: np.ndarray | None = None,
 ) -> list[TelegraphZone]:
     """Extract hollow faint-red warning ring/telegraph markers."""
 
@@ -346,7 +353,7 @@ def extract_telegraphs(
         if (bx0 == 0 and by0 == 0 and bx1 == frame_w and by1 == frame_h)
         else frame[by0:by1, bx0:bx1]
     )
-    mask = telegraph_mask(roi, cfg)
+    mask = telegraph_mask(roi, cfg, solid_mask=solid_mask)
     count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
     zones: list[TelegraphZone] = []
     min_r = 0.5 * max(float(expected_ball_radius), 1.0)
@@ -607,8 +614,9 @@ def extract_frame(
         telegraphs: list[TelegraphZone] = []
     else:
         hazard_roi = frame if full_hazard else frame[hy0:hy1, hx0:hx1]
+        r_mask = red_mask(hazard_roi, cfg)
         hazards = extract_blobs(
-            red_mask(hazard_roi, cfg),
+            r_mask,
             cfg.min_blob_area,
             edge_radius=expected_ball_radius,
             origin=(hx0, hy0),
@@ -621,6 +629,7 @@ def extract_frame(
                 cfg,
                 expected_ball_radius=expected_ball_radius,
                 bounds=None if full_hazard else (hx0, hy0, hx1, hy1),
+                solid_mask=r_mask,
             )
             if cfg.detect_telegraphs
             else []

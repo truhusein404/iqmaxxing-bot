@@ -106,16 +106,28 @@ class BallTracker:
         matched_new: set[int] = set()
 
         if n_old and n_new:
-            old_xy = np.array([[t.x, t.y] for t in old_tracks], dtype=np.float64)
+            pred_xy = np.empty((n_old, 2), dtype=np.float64)
+            old_r = np.empty((n_old,), dtype=np.float64)
+            for row, t in enumerate(old_tracks):
+                if t.confirmed:
+                    extrap_dt = min(max(timestamp - t.last_time, 0.0), cfg.reset_gap_s)
+                    pred_xy[row, 0] = t.x + t.vx * extrap_dt
+                    pred_xy[row, 1] = t.y + t.vy * extrap_dt
+                else:
+                    pred_xy[row, 0] = t.x
+                    pred_xy[row, 1] = t.y
+                old_r[row] = t.radius
             new_xy = np.array([[d.cx, d.cy] for d in detections], dtype=np.float64)
-            dist = np.linalg.norm(old_xy[:, None, :] - new_xy[None, :, :], axis=2)
+            new_r = np.array([d.radius for d in detections], dtype=np.float64)
+            dist = np.linalg.norm(pred_xy[:, None, :] - new_xy[None, :, :], axis=2)
             base_gate = self._gate_for_dt(effective_dt)
             gates = np.array(
                 [base_gate * (1.0 + 0.5 * t.misses) for t in old_tracks],
                 dtype=np.float64,
             )
             big = 1e9
-            gated_cost = np.where(dist <= gates[:, None], dist, big)
+            cost = dist + 0.35 * np.abs(old_r[:, None] - new_r[None, :])
+            gated_cost = np.where(dist <= gates[:, None], cost, big)
             if _linear_sum_assignment is not None:
                 rows, cols = _linear_sum_assignment(gated_cost)
                 pairs = list(zip(rows.tolist(), cols.tolist(), strict=True))
@@ -143,8 +155,28 @@ class BallTracker:
                     track.confirmed = True
                 else:
                     a = cfg.velocity_ema_alpha
-                    track.vx = a * raw_vx + (1.0 - a) * track.vx
-                    track.vy = a * raw_vy + (1.0 - a) * track.vy
+                    # Time-normalized EMA so smoothing is consistent across FPS;
+                    # equals cfg.velocity_ema_alpha exactly at 60 FPS (elapsed=1/60).
+                    alpha_eff = 1.0 if a >= 1.0 else 1.0 - (1.0 - a) ** (elapsed * 60.0)
+                    snap = cfg.bounce_snap_speed_px_s
+                    if (
+                        snap > 0.0
+                        and raw_vx * track.vx < 0.0
+                        and abs(raw_vx) >= snap
+                        and abs(track.vx) >= snap
+                    ):
+                        track.vx = raw_vx
+                    else:
+                        track.vx = alpha_eff * raw_vx + (1.0 - alpha_eff) * track.vx
+                    if (
+                        snap > 0.0
+                        and raw_vy * track.vy < 0.0
+                        and abs(raw_vy) >= snap
+                        and abs(track.vy) >= snap
+                    ):
+                        track.vy = raw_vy
+                    else:
+                        track.vy = alpha_eff * raw_vy + (1.0 - alpha_eff) * track.vy
                 ar = cfg.radius_ema_alpha
                 track.radius = ar * det.radius + (1.0 - ar) * track.radius
                 track.x = det.cx

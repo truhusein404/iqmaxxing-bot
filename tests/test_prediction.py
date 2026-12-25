@@ -339,3 +339,38 @@ def test_full_playfield_explicit_argument_matches_default() -> None:
     np.testing.assert_array_equal(base.valid, with_full.valid)
     # Full despawn mode still uses the radius-dependent W + R = 672 bound.
     assert with_full.valid[0].tolist() == [True, False, False, False]
+
+
+def test_missed_frame_advances_occluded_track_including_reflection() -> None:
+    p = BallPredictor(PredictionSettings(horizon_s=0.1, step_s=0.05, bounce_mode="bounce"))
+    # Confirmed track missed 2 frames (last seen at t=0.0, now=0.05).
+    tr = Track(
+        track_id=1,
+        x=640.0,
+        y=100.0,
+        vx=400.0,
+        vy=0.0,
+        radius=12.0,
+        confirmed=True,
+        last_time=0.0,
+        misses=2,
+    )
+    pred = p.predict([tr], 660.0, 540.0, 12.0, now=0.05)
+    # Advance 0.05s: x = 640 + 20 = 660 -> reflects around 648 to 636, vx = -400.
+    assert pred.starts is not None
+    np.testing.assert_allclose(pred.starts[0], [636.0, 100.0])
+    np.testing.assert_allclose(pred.positions[0, :, 0], [616.0, 596.0])
+
+
+def test_latency_lead_projects_confirmed_tracks_forward() -> None:
+    p = BallPredictor(PredictionSettings(horizon_s=0.1, step_s=0.05, latency_lead_s=0.02))
+    confirmed = track(100.0, 100.0, vx=500.0, confirmed=True, track_id=1)
+    tentative = track(200.0, 100.0, vx=500.0, confirmed=False, track_id=2)
+    pred = p.predict([confirmed, tentative], 660.0, 540.0, 12.0)
+    assert pred.starts is not None
+    # Confirmed track shifts forward by 500 * 0.02 = 10 px before tau=0.
+    np.testing.assert_allclose(pred.starts[0], [110.0, 100.0])
+    np.testing.assert_allclose(pred.positions[0, :, 0], [135.0, 160.0])
+    # Tentative track stays stationary.
+    np.testing.assert_allclose(pred.starts[1], [200.0, 100.0])
+    np.testing.assert_allclose(pred.positions[1, :, 0], [200.0, 200.0])

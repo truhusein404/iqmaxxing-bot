@@ -548,3 +548,53 @@ def test_loop_pause_mode_toggle_and_replay_save_hotkeys(tmp_path) -> None:
     assert replay_out.is_file()
     data = load_replay(replay_out)
     assert len(data["frames"]) == 3
+
+
+def test_subpixel_cursor_accumulator_reaches_target_at_240fps() -> None:
+    cal = make_calibration()
+    # Start 20 px left of arena center (outside the 12 px calm deadband); at
+    # 240 FPS each damped step near the target is < 0.5 px, which would stall
+    # without the sub-pixel accumulator.
+    act = FakeActuator((LEFT + 310, TOP + 270))
+    loop = BotLoop(None, act, make_cfg(humanize=False), cal, kill_switch=lambda: False)
+    for i in range(180):
+        px = float(act.pos[0] - LEFT)
+        py = float(act.pos[1] - TOP)
+        frame = arena_frame(player=(px, py))
+        loop.step(CapturedFrame(frame=frame, timestamp=1.0 + i / 240.0))
+    assert act.pos[0] - LEFT == pytest.approx(330, abs=1)
+    assert act.pos[1] - TOP == pytest.approx(270, abs=1)
+
+
+def test_humanized_loop_survives_dense_multi_ball_wave() -> None:
+    cal = make_calibration()
+    act = FakeActuator((LEFT + 330, TOP + 270))
+    cfg = make_cfg(humanize=True)
+    loop = BotLoop(None, act, cfg, cal, kill_switch=lambda: False, humanizer_seed=123)
+
+    # Four incoming balls crossing near the center at staggered times.
+    balls_spec = [
+        (330.0, 80.0, 0.0, 420.0),
+        (120.0, 270.0, 440.0, 0.0),
+        (540.0, 260.0, -410.0, 20.0),
+        (310.0, 470.0, 15.0, -390.0),
+    ]
+    dt = 1.0 / 120.0
+    physical_hits = 0
+    for i in range(100):
+        t = i * dt
+        px = float(np.clip(act.pos[0] - LEFT, 0, WIDTH - 1))
+        py = float(np.clip(act.pos[1] - TOP, 0, HEIGHT - 1))
+        ball_xy = []
+        for bx0, by0, vx, vy in balls_spec:
+            bx = bx0 + vx * t
+            by = by0 + vy * t
+            if 0.0 <= bx <= WIDTH and 0.0 <= by <= HEIGHT:
+                ball_xy.append((bx, by))
+                if i >= 2 and np.hypot(px - bx, py - by) < 18.0:
+                    physical_hits += 1
+        frame = arena_frame(ball_xy, player=(px, py))
+        loop.step(CapturedFrame(frame=frame, timestamp=2.0 + t))
+
+    assert physical_hits == 0
+    assert loop.stats.frames == 100
