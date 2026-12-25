@@ -1,0 +1,11 @@
+# Core runtime dependencies (Windows 10/11)
+numpy>=1.26
+opencv-python-headless>=4.8
+scipy>=1.11
+mss>=9.0
+dxcam>=0.3.0; sys_platform == "win32"
+
+# Optional: BetterCam is an alternative high-FPS backend. Install it manually
+# instead of dxcam if you prefer it:  pip install bettercam
+# Development / tests:
+#   pytest>=8

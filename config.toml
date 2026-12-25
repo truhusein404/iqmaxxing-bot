@@ -1,0 +1,104 @@
+# IQMAXXING bot configuration. Every value is optional; built-in defaults match
+# this file except [playfield].mode, which is intentionally "right_half" here
+# so ranked 1v1 works out of the box (the built-in default is "full"; override
+# with `--playfield full` for the normal solo arena). Values shown here reflect
+# an unmodified 660x540 arena (browser zoom 100%, sensitivity 1.0x, windowed).
+# After changing the page size/zoom, re-run calibration; radii scale with the
+# measured arena width automatically.
+
+[geometry]
+# Logical game units from the IQMAXXING simulation. Radii are multiplied by
+# (measured arena width / reference_width); override *_radius_px to pin them.
+reference_width = 660.0
+reference_height = 540.0
+reference_ball_radius = 12.0
+reference_player_radius = 6.0
+# ball_radius_px = 12.0
+# player_radius_px = 6.0
+
+[vision]
+red_mode = "bgr"                # "bgr" (fast) or "hsv"
+red_min_r = 165                 # R > 165
+red_min_r_minus_g = 55          # R - G > 55
+red_min_r_minus_b = 55          # R - B > 55
+# HSV thresholds, used only when red_mode = "hsv"
+hsv_h_low_max = 12
+hsv_h_high_min = 168
+hsv_min_s = 110
+hsv_min_v = 120
+white_min = 225                 # player core: B, G, R > 225
+min_blob_area = 20              # discard tiny red specks
+min_player_area = 6
+player_min_fill = 0.62          # roundness filter for white popups/text
+player_aspect_deviation = 0.5
+player_fallback_max_jump_px = 90.0
+
+[tracking]
+gate_px_at_60fps = 65.0         # association gate, shrinks at 120+ FPS
+min_gate_px = 20.0
+max_gate_px = 110.0
+max_missed_frames = 2           # drop a track on its 3rd missed frame
+velocity_ema_alpha = 0.4
+radius_ema_alpha = 0.35
+reset_gap_s = 0.15              # restart tracking after a stutter this long
+uncertain_margin_px = 14.0      # extra hit buffer until frame 2 confirms velocity
+
+[prediction]
+horizon_s = 0.85
+step_s = 0.05
+bounce_mode = "despawn"         # "despawn" (normal mode) or "bounce" (BANDE)
+
+[playfield]
+# Which part of the calibrated 660x540 canvas is your active arena:
+#   "full"       = normal solo arena (the whole frame)
+#   "right_half" = ranked 1v1 and ranked warm-up: your own half is rendered on
+#                  the right half of the canvas; hazards bounce at the outer
+#                  right wall and despawn past the other three edges
+#   "left_half"  = mirrored DUAL/replay layout where your half is on the left
+# Ranked mode has no BANDE/BILLIARD/CURVE events, so half fields always use
+# the game's half-field physics and ignore [prediction].bounce_mode.
+mode = "right_half"
+
+[planner]
+safety_margin_px = 10.0
+ring_radii = [25.0, 65.0, 120.0]
+ring_angles = [18, 20, 24]      # +1 stay candidate = 63 candidates
+# wall_pad_px = 12.0            # default max(player_radius + 6, 12)
+hard_penalty = 1000000.0
+threat_weight = 40.0
+threat_decay_per_s = 2.0        # w(tau) = exp(-2*tau)
+wall_clearance_px = 78.0
+wall_penalty_weight = 8.0
+corner_penalty_multiplier = 2.0
+center_weight = 0.6
+continuity_weight = 0.25
+# NOTE: the planner simulates the player with the [actuation] servo limits
+# below, so planned paths match real cursor motion at every frame rate.
+
+[actuation]
+mode = "absolute"               # "absolute" (recommended) or "relative"
+# Cursor servo shared with the planner: first-order response (response_s)
+# capped at max_speed_px_s. Both are per-second, so 60/144/240 FPS behave alike.
+max_speed_px_s = 650.0
+response_s = 0.045
+
+[humanize]
+enabled = true
+jitter_px = 1.25                # smooth target jitter (OU process)
+jitter_correlation_s = 0.18
+speed_variation = 0.06          # +/- 6% speed cap
+response_variation = 0.10       # +/- 10% response time
+update_s = 0.25
+
+[capture]
+backend = "auto"                # "auto" -> DXcam, BetterCam, mss
+target_fps = 240
+# output_index = 0              # manual DXcam output override (device 0)
+
+[calibration]
+window_title = "IQMAXXING"      # browser window title substring probed by --auto
+aspect_tolerance = 0.08
+inset_px = 3
+canny_low = 40
+canny_high = 120
+min_arena_width = 160

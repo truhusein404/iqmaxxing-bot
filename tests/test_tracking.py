@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from iqbot.config import TrackingSettings
+from iqbot.tracking import BallTracker, _greedy_assignment
+from iqbot.vision import Blob
+
+DT60 = 1.0 / 60.0
+DT120 = 1.0 / 120.0
+
+
+def blob(x: float, y: float, radius: float = 12.0, edge: bool = False) -> Blob:
+    return Blob(
+        cx=x,
+        cy=y,
+        area=int(round(math.pi * radius * radius)),
+        radius=radius,
+        left=int(x - radius),
+        top=int(y - radius),
+        width=int(2 * radius),
+        height=int(2 * radius),
+        touches_edge=edge,
+    )
+
+
+def test_first_frame_is_tentative_then_velocity_is_seeded_and_ema_smoothed() -> None:
+    tracker = BallTracker(TrackingSettings())
+    first = tracker.update([blob(100, 100)], 1.0)
+    assert len(first) == 1
+    t = first[0]
+    assert t.track_id == 1 and not t.confirmed
+    assert (t.vx, t.vy) == (0.0, 0.0)
+    assert t.hits == 1 and t.misses == 0
+
+    # 10 px in 1/60 s => 600 px/s; the second observation confirms the track.
+    second = tracker.update([blob(110, 100)], 1.0 + DT60)
+    t = second[0]
+    assert t.track_id == 1 and t.confirmed
+    assert t.vx == pytest.approx(600.0)
+    assert t.vy == pytest.approx(0.0)
+    assert t.x == 110 and t.y == 100
+
+    # 14 px in 1/60 s => 840 px/s raw, EMA alpha 0.4 => 0.4*840 + 0.6*600 = 696.
+    third = tracker.update([blob(124, 100)], 1.0 + 2 * DT60)
+    assert third[0].vx == pytest.approx(696.0)
+    assert third[0].hits == 3
+    assert third[0].age == 3
+
+    # Fourth step with zero raw velocity drags the EMA down: 0.6*696.
+    fourth = tracker.update([blob(124, 100)], 1.0 + 3 * DT60)
+    assert fourth[0].vx == pytest.approx(0.6 * 696.0)
+
+
+def test_radius_ema() -> None:
+    tracker = BallTracker(TrackingSettings(radius_ema_alpha=0.35))
+    tracker.update([blob(100, 100, radius=12)], 1.0)
+    tracks = tracker.update([blob(104, 100, radius=20)], 1.0 + DT60)
+    assert tracks[0].radius == pytest.approx(0.35 * 20 + 0.65 * 12)
+
+
+def test_hungarian_matching_keeps_ids_when_detections_are_reordered() -> None:
+    tracker = BallTracker(TrackingSettings())
+    tracks = tracker.update([blob(100, 100), blob(400, 100)], 1.0)
+    id_left, id_right = tracks[0].track_id, tracks[1].track_id
+    assert (id_left, id_right) == (1, 2)
+
+    # Detections arrive right-first.  Nearest-neighbour assignment must not
+    # swap the identities.
+    tracks = tracker.update([blob(395, 100), blob(105, 100)], 1.0 + DT60)
+    by_id = {t.track_id: t for t in tracks}
+    assert set(by_id) == {1, 2}
+    assert by_id[id_left].x == 105 and by_id[id_left].vx == pytest.approx(300.0)
+    assert by_id[id_right].x == 395 and by_id[id_right].vx == pytest.approx(-300.0)
+
+
+def test_gate_scales_down_at_120_fps() -> None:
+    # 50 px displacement in one frame: inside the 65 px 60 FPS gate, outside
+    # the 32.5 px gate at 120 FPS.
+    t60 = BallTracker(TrackingSettings())
+    t60.update([blob(100, 100)], 1.0)
+    out60 = t60.update([blob(150, 100)], 1.0 + DT60)
+    assert len(out60) == 1 and out60[0].track_id == 1 and out60[0].confirmed
+
+    t120 = BallTracker(TrackingSettings())
+    t120.update([blob(100, 100)], 1.0)
+    out120 = t120.update([blob(150, 100)], 1.0 + DT120)
+    # Old track survives as unmatched (miss 1); far detection starts track 2.
+    assert {t.track_id for t in out120} == {1, 2}
+    old = next(t for t in out120 if t.track_id == 1)
+    new = next(t for t in out120 if t.track_id == 2)
+    assert old.misses == 1 and old.x == 100 and not old.confirmed
+    assert new.misses == 0 and new.x == 150 and not new.confirmed
+
+
+def test_gate_is_clamped_to_configured_bounds() -> None:
+    cfg = TrackingSettings(gate_px_at_60fps=65.0, min_gate_px=20.0, max_gate_px=110.0)
+    tracker = BallTracker(cfg)
+    assert tracker._gate_for_dt(1.0 / 60.0) == pytest.approx(65.0)
+    assert tracker._gate_for_dt(1.0 / 120.0) == pytest.approx(32.5)
+    assert tracker._gate_for_dt(1.0 / 1000.0) == pytest.approx(20.0)
+    assert tracker._gate_for_dt(0.25) == pytest.approx(65.0)  # capped at 1x
+
+
+def test_missed_frames_grace_and_drop() -> None:
+    tracker = BallTracker(TrackingSettings(max_missed_frames=2))
+    tracker.update([blob(100, 100)], 1.0)
+    t = 1.0
+    for expected_misses in (1, 2):
+        t += DT60
+        tracks = tracker.update([], t)
+        assert len(tracks) == 1
+        assert tracks[0].misses == expected_misses
+        assert tracks[0].hits == 1  # no phantom updates while invisible
+    t += DT60
+    assert tracker.update([], t) == []
+
+    # A detection during the grace period resumes the same track.
+    tracker = BallTracker(TrackingSettings(max_missed_frames=2))
+    tracker.update([blob(100, 100)], 1.0)
+    tracker.update([blob(104, 100)], 1.0 + DT60)  # confirmed, vx=240
+    tracker.update([], 1.0 + 2 * DT60)  # miss 1
+    resumed = tracker.update([blob(112, 100)], 1.0 + 3 * DT60)
+    assert len(resumed) == 1 and resumed[0].track_id == 1
+    assert resumed[0].misses == 0
+    # Raw velocity spans the 2-frame gap since the last hit (8 px / 2/60 s).
+    raw = 8.0 / (2 * DT60)
+    assert resumed[0].vx == pytest.approx(0.4 * raw + 0.6 * 240.0)
+
+
+def test_duplicate_timestamp_falls_back_to_frame_interval() -> None:
+    tracker = BallTracker(TrackingSettings())
+    tracker.update([blob(100, 100)], 1.0)
+    # Same timestamp again with a moved detection: dt=0 must not divide by
+    # ~1e-4 and explode the velocity; it uses the 60 FPS interval instead.
+    tracks = tracker.update([blob(104, 100)], 1.0)
+    assert len(tracks) == 1 and tracks[0].confirmed
+    assert tracks[0].vx == pytest.approx(4.0 * 60.0)
+    assert tracks[0].vy == pytest.approx(0.0)
+
+
+def test_long_gap_resets_tracking_and_ids_stay_monotonic() -> None:
+    tracker = BallTracker(TrackingSettings(reset_gap_s=0.15))
+    tracker.update([blob(100, 100)], 1.0)
+    tracks = tracker.update([blob(102, 100)], 1.0 + 0.2)
+    assert len(tracks) == 1
+    assert tracks[0].track_id == 2
+    assert not tracks[0].confirmed
+    assert tracks[0].x == 102
+
+    tracker.reset()
+    assert tracker.tracks == []
+    tracks = tracker.update([blob(102, 100)], 1.0 + 0.2 + DT60)
+    assert tracks[0].track_id == 3
+
+    # Backwards timestamps are treated as a discontinuity, not negative dt.
+    tracks = tracker.update([blob(104, 100)], 1.0)
+    assert len(tracks) == 1 and tracks[0].track_id == 4
+
+
+def test_new_unmatched_detections_spawn_tracks_with_edge_radius() -> None:
+    tracker = BallTracker(TrackingSettings())
+    tracks = tracker.update([blob(150, 100), blob(5, 50, radius=12.0, edge=True)], 2.0)
+    assert [t.track_id for t in tracks] == [1, 2]
+    assert tracks[1].radius == 12.0 and tracks[1].last_edge
+    assert all(not t.confirmed for t in tracks)
+
+
+def test_greedy_assignment_fallback_is_gated_and_one_to_one() -> None:
+    import numpy as np
+
+    cost = np.array(
+        [
+            [5.0, 1.0, 1e9],
+            [2.0, 1e9, 1e9],
+            [1e9, 1e9, 1e9],
+        ]
+    )
+    pairs = sorted(_greedy_assignment(cost))
+    assert pairs == [(0, 1), (1, 0)]

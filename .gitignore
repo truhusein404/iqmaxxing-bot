@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Build artifacts
+dist/
+build/
+
+# Local calibration artifacts and logs
+arena.json
+calibration.png
+calibration_debug.png
+*.log
+
+# Editors
+.idea/
+.vscode/

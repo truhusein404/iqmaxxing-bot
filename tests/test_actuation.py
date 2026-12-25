@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+import iqbot.actuation as actuation
+from iqbot.actuation import (
+    MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK,
+    Humanizer,
+    Win32Actuator,
+    damped_step,
+    normalize_absolute,
+)
+from iqbot.config import ActuationSettings, HumanizeSettings
+from iqbot.geometry import Rect
+
+
+def test_damped_step_first_order_response_and_speed_cap() -> None:
+    # First-order response: fraction 1 - exp(-dt / response_s).
+    frac = 1.0 - math.exp(-0.05 / 0.05)
+    np.testing.assert_allclose(
+        damped_step((0.0, 0.0), (100.0, 0.0), 0.05, 1e9, 0.05),
+        [100.0 * frac, 0.0],
+    )
+    # Speed cap wins when the response would move farther than vmax * dt.
+    np.testing.assert_allclose(damped_step((0.0, 0.0), (100.0, 0.0), 0.1, 500.0, 0.0), [50.0, 0.0])
+    # Cap is applied along the direction of travel, not clipped per axis.
+    step = damped_step((10.0, 20.0), (110.0, 120.0), 0.1, 300.0, 0.0)
+    delta = step - np.array([10.0, 20.0])
+    assert np.linalg.norm(delta) == pytest.approx(30.0)
+    np.testing.assert_allclose(delta, [30.0 / math.sqrt(2)] * 2)
+    # Already at target: no movement; dt = 0 also holds position.
+    np.testing.assert_allclose(damped_step((5.0, 6.0), (5.0, 6.0), 0.05, 650.0, 0.045), [5.0, 6.0])
+    np.testing.assert_allclose(damped_step((1.0, 2.0), (100.0, 0.0), 0.0, 650.0, 0.045), [1.0, 2.0])
+    # A large step never overshoots the target.
+    np.testing.assert_allclose(damped_step((0.0, 0.0), (5.0, 0.0), 1.0, 1e6, 0.01), [5.0, 0.0])
+
+
+def test_damped_step_is_frame_rate_independent() -> None:
+    def simulate(fps: int, *, target_x: float, vmax: float, response_s: float) -> float:
+        pos = np.zeros(2)
+        dt = 1.0 / fps
+        for _ in range(int(round(0.25 * fps))):
+            pos = damped_step(pos, np.array([target_x, 0.0]), dt, vmax, response_s)
+        return float(pos[0])
+
+    # Capped regime: identical distance travelled (vmax * t) at every FPS.
+    capped = [
+        simulate(fps, target_x=1000.0, vmax=650.0, response_s=0.045) for fps in (60, 144, 240)
+    ]
+    assert capped == pytest.approx([162.5, 162.5, 162.5], abs=1e-9)
+
+    # Pure exponential regime: remaining distance d0 * exp(-t / response_s).
+    free = [simulate(fps, target_x=50.0, vmax=1e9, response_s=0.045) for fps in (60, 144, 240)]
+    expected = 50.0 * (1.0 - math.exp(-0.25 / 0.045))
+    assert free == pytest.approx([expected, expected, expected], abs=1e-9)
+
+
+def test_normalize_absolute_maps_to_win32_range() -> None:
+    vr = Rect(0, 0, 1920, 1080)
+    assert normalize_absolute(0, 0, vr) == (0, 0)
+    assert normalize_absolute(1919, 1079, vr) == (65535, 65535)
+    # Outside coordinates clamp to the 0..65535 range.
+    assert normalize_absolute(-500, 5000, vr) == (0, 65535)
+    # Multi-monitor virtual desktop with negative origin and non-16:9 aspect.
+    vr2 = Rect(-1280, -200, 1920, 880)  # 3200 x 1080
+    assert normalize_absolute(-1280, -200, vr2) == (0, 0)
+    assert normalize_absolute(1919, 879, vr2) == (65535, 65535)
+    mid = normalize_absolute(320, 340, vr2)
+    assert mid == (round(1600 * 65535 / 3199), round(540 * 65535 / 1079))
+
+
+def _bare_actuator(mode: str, virtual_rect: Rect) -> Win32Actuator:
+    # Build without touching ctypes/OS state so the coordinate logic can be
+    # tested on any platform.
+    act = object.__new__(Win32Actuator)
+    act.settings = ActuationSettings(mode=mode)
+    act.virtual_rect = virtual_rect
+    act._last_position = (0, 0)
+    return act
+
+
+def test_win32_actuator_absolute_clamps_and_flags() -> None:
+    act = _bare_actuator("absolute", Rect(0, 0, 1920, 1080))
+    calls: list[tuple[int, int, int]] = []
+
+    def fake_send(dx: int, dy: int, flags: int) -> tuple[int, int]:
+        calls.append((dx, dy, flags))
+        return (dx, dy)
+
+    act._send = fake_send  # type: ignore[method-assign]
+    act.move_to_screen(960.0, 540.0)
+    expected_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+    assert calls == [(*(normalize_absolute(960.0, 540.0, act.virtual_rect)), expected_flags)]
+    # Out-of-bounds requests are clamped to the virtual desktop before mapping.
+    act.move_to_screen(-50.0, 9999.0)
+    assert calls[-1] == (0, 65535, expected_flags)
+
+
+def test_win32_actuator_relative_uses_cursor_delta(monkeypatch: pytest.MonkeyPatch) -> None:
+    act = _bare_actuator("relative", Rect(0, 0, 1920, 1080))
+    monkeypatch.setattr(actuation, "get_cursor_pos", lambda: (100, 100))
+    calls: list[tuple[int, int, int]] = []
+
+    def fake_send(dx: int, dy: int, flags: int) -> tuple[int, int]:
+        calls.append((dx, dy, flags))
+        return (dx, dy)
+
+    act._send = fake_send  # type: ignore[method-assign]
+    act.move_to_screen(130.4, 90.0)
+    assert calls == [(30, -10, MOUSEEVENTF_MOVE)]
+    # Exactly on the current pixel: no SendInput is issued.
+    act.move_to_screen(100.2, 100.0)
+    assert len(calls) == 1
+    assert act._last_position == (100, 100)
+
+
+def test_humanizer_disabled_is_an_exact_identity() -> None:
+    h = Humanizer(HumanizeSettings(enabled=False), seed=1)
+    target = np.array([100.0, 200.0])
+    tgt, speed, response = h.modulate(target, 650.0, 0.045, 1.0 / 60.0)
+    np.testing.assert_array_equal(tgt, target)
+    assert tgt is not target
+    assert speed == 650.0 and response == 0.045
+    assert (h._offset == 0.0).all()
+
+
+def test_humanizer_zero_noise_settings_are_identity() -> None:
+    cfg = HumanizeSettings(enabled=True, jitter_px=0.0, speed_variation=0.0, response_variation=0.0)
+    h = Humanizer(cfg, seed=7)
+    for _ in range(5):
+        tgt, speed, response = h.modulate(np.array([10.0, 20.0]), 650.0, 0.045, 1.0 / 120.0)
+        np.testing.assert_array_equal(tgt, [10.0, 20.0])
+        assert speed == 650.0 and response == 0.045
+
+
+def test_humanizer_is_deterministic_and_bounded() -> None:
+    cfg = HumanizeSettings()
+    a = Humanizer(cfg, seed=1234)
+    b = Humanizer(cfg, seed=1234)
+    xs: list[float] = []
+    ys: list[float] = []
+    speeds: list[float] = []
+    responses: list[float] = []
+    target = np.array([330.0, 270.0])
+    for _ in range(1200):  # 5 seconds at 240 FPS
+        ta, va, ra = a.modulate(target, 650.0, 0.045, 1.0 / 240.0)
+        tb, vb, rb = b.modulate(target, 650.0, 0.045, 1.0 / 240.0)
+        np.testing.assert_array_equal(ta, tb)
+        assert va == vb and ra == rb
+        xs.append(ta[0] - 330.0)
+        ys.append(ta[1] - 270.0)
+        speeds.append(va)
+        responses.append(ra)
+    xs_arr, ys_arr = np.array(xs), np.array(ys)
+    # Correlated OU noise with stationary std = jitter_px (1.25), and never
+    # anywhere near the planner's 10 px safety margin.
+    assert np.std(xs_arr) == pytest.approx(cfg.jitter_px, rel=0.25)
+    assert np.std(ys_arr) == pytest.approx(cfg.jitter_px, rel=0.25)
+    assert np.abs(xs_arr).max() < 6.0 and np.abs(ys_arr).max() < 6.0
+    # Smoothness: frame-to-frame change is far smaller than the spread.
+    assert np.abs(np.diff(xs_arr)).max() < 1.0
+    # Speed and response modulation stay within the configured bands.
+    assert min(speeds) >= 650.0 * (1.0 - cfg.speed_variation) - 1e-12
+    assert max(speeds) <= 650.0 * (1.0 + cfg.speed_variation) + 1e-12
+    assert min(responses) >= 0.045 * (1.0 - cfg.response_variation) - 1e-12
+    assert max(responses) <= 0.045 * (1.0 + cfg.response_variation) + 1e-12
+    # Modulation actually varies over time.
+    assert len(set(speeds)) > 1 and len(set(responses)) > 1
+    assert np.std(speeds) > 1e-4 and np.std(responses) > 1e-4
+
+
+def test_humanizer_refreshes_on_schedule_and_reset_clears_state() -> None:
+    cfg = HumanizeSettings(update_s=0.25)
+    h = Humanizer(cfg, seed=5)
+    speeds = [h.modulate(np.array([0.0, 0.0]), 650.0, 0.045, 0.1)[1] for _ in range(10)]
+    # Initial refresh on call 1, then refreshes after 0.25 s of accumulated dt
+    # (calls 4, 7, 10) => several distinct speed multipliers.
+    assert len(set(speeds)) >= 3
+    assert h._offset[0] != 0.0 or h._offset[1] != 0.0
+    h.reset()
+    assert (h._offset == 0.0).all()
+    tgt, speed, response = h.modulate(np.array([0.0, 0.0]), 650.0, 0.045, 0.0)
+    np.testing.assert_array_equal(tgt, [0.0, 0.0])
+    assert 650.0 * (1 - cfg.speed_variation) <= speed <= 650.0 * (1 + cfg.speed_variation)
+    assert 0.045 * (1 - cfg.response_variation) <= response <= 0.045 * (1 + cfg.response_variation)
+
+
+def test_humanizer_dt_is_clamped_for_huge_stutters() -> None:
+    cfg = HumanizeSettings(jitter_px=2.0, jitter_correlation_s=0.18)
+    h = Humanizer(cfg, seed=9)
+    h.modulate(np.array([0.0, 0.0]), 650.0, 0.045, 1.0 / 240.0)
+    tgt, _, _ = h.modulate(np.array([0.0, 0.0]), 650.0, 0.045, 10.0)  # 10 s stutter
+    # dt is clamped to 0.1 s, so the offset cannot teleport beyond roughly
+    # jitter_px*3 standard deviations (plus previous state decay ~0.57).
+    assert np.abs(tgt).max() < 15.0
