@@ -125,6 +125,19 @@ def run_quickstart_wizard(
 
         calibration: ArenaCalibration | None = None
         if existing is not None:
+            aspect = existing.rect.width / max(existing.rect.height, 1)
+            ref_aspect = cfg.geometry.reference_width / cfg.geometry.reference_height
+            suspicious = (
+                existing.rect.width < cfg.calibration.min_arena_width
+                or abs(aspect - ref_aspect) / ref_aspect > 0.25
+            )
+            default_cal_idx = 2 if suspicious else 1
+            if suspicious:
+                print_fn(
+                    f"Warning: saved calibration ({existing.rect.width}x{existing.rect.height}, "
+                    f"aspect={aspect:.2f}) looks off (expected ~{ref_aspect:.2f}, "
+                    f"width >= {cfg.calibration.min_arena_width}). Re-calibrating is recommended."
+                )
             cal_idx = _prompt_choice(
                 "Calibration:",
                 [
@@ -135,7 +148,7 @@ def run_quickstart_wizard(
                     "Auto-detect arena border",
                     "Manual calibration (F8 / F9 corners)",
                 ],
-                1,
+                default_cal_idx,
                 input_fn,
                 print_fn,
             )

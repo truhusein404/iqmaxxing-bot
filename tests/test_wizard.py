@@ -86,3 +86,46 @@ def test_wizard_solo_bande_and_auto_fallback_to_manual(tmp_path: Path, monkeypat
     assert captured["cal"].method == "manual"
     assert captured["replay_path"] is not None
     assert arena.is_file()
+
+
+def test_wizard_warns_and_defaults_to_auto_for_suspicious_calibration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monitor = _make_monitor()
+    arena = tmp_path / "arena.json"
+    bad_cal = ArenaCalibration.create(Rect(100, 100, 332, 241), monitor, "manual", 0.35)
+    bad_cal.save(arena)
+    auto_cal = ArenaCalibration.create(Rect(100, 50, 760, 590), monitor, "auto", 1.0)
+    monkeypatch.setattr(wizard, "enumerate_monitors", lambda: [monitor])
+
+    class _Det:
+        aspect = 660 / 540
+
+    monkeypatch.setattr(
+        wizard,
+        "auto_calibrate",
+        lambda *a, **k: (auto_cal, _Det(), None, None),
+    )
+
+    messages: list[str] = []
+    # Enter (right_half), Enter (defaults to 2 = Auto-detect!), Enter (no replay)
+    answers = iter(["", "", ""])
+    captured: dict = {}
+
+    def fake_runner(cfg, cal, arena_path, replay_path, record_frames, countdown) -> int:
+        captured["cal"] = cal
+        return 0
+
+    cfg = BotConfig()
+    cfg.playfield.mode = "right_half"
+    rc = wizard.run_quickstart_wizard(
+        cfg,
+        arena_path=str(arena),
+        input_fn=lambda _prompt: next(answers),
+        print_fn=messages.append,
+        runner=fake_runner,
+    )
+    assert rc == 0
+    assert any("looks off" in m for m in messages)
+    assert captured["cal"].method == "auto"
+    assert captured["cal"].rect.width == 660

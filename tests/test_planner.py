@@ -754,3 +754,29 @@ def test_refine_plan_escape_lookahead_avoids_trapped_corner_pocket() -> None:
     # tight corner pocket.
     assert np.linalg.norm(refined.target) > 65.0
     assert not refined.hard_collision[refined.chosen_index]
+
+
+def test_planner_scales_rings_margins_and_speed_with_canvas_zoom() -> None:
+    g1 = resolve_geometry(660, 540, BotConfig().geometry)
+    g2 = resolve_geometry(1320, 1080, BotConfig().geometry)
+    cfg = PlanningSettings(safety_margin_px=10.0, ring_radii=(25.0, 65.0), ring_angles=(8, 8))
+    act = ActuationSettings(max_speed_px_s=650.0, response_s=0.045)
+    p1 = Planner(cfg, g1, uncertain_margin_px=14.0, actuation=act)
+    p2 = Planner(cfg, g2, uncertain_margin_px=14.0, actuation=act)
+    assert p2.scale == pytest.approx(2.0)
+    assert p2.ring_radii == pytest.approx(tuple(r * 2.0 for r in p1.ring_radii))
+    assert p2.safety_margin_px == pytest.approx(p1.safety_margin_px * 2.0)
+    assert p2.uncertain_margin_px == pytest.approx(p1.uncertain_margin_px * 2.0)
+    assert p2.wall_clearance_px == pytest.approx(p1.wall_clearance_px * 2.0)
+    assert p2.max_speed_px_s == pytest.approx(p1.max_speed_px_s * 2.0)
+
+
+def test_refine_plan_calm_far_prev_target_returns_to_center() -> None:
+    g = geometry()
+    planner = Planner(PlanningSettings(target_hysteresis=0.25), g)
+    player = np.array([500.0, 400.0])
+    far_prev = np.array([500.0, 400.0])
+    empty = empty_prediction()
+    base = planner.plan(player, empty)
+    refined = planner.refine_plan(player, empty, base, previous_target=far_prev)
+    np.testing.assert_allclose(refined.target, [330.0, 270.0])

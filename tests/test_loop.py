@@ -598,3 +598,20 @@ def test_humanized_loop_survives_dense_multi_ball_wave() -> None:
 
     assert physical_hits == 0
     assert loop.stats.frames == 100
+
+
+def test_large_external_cursor_jump_resets_stale_target_and_velocity() -> None:
+    cal = make_calibration()
+    act = FakeActuator((LEFT + 330, TOP + 270))
+    loop = BotLoop(None, act, make_cfg(humanize=True), cal, kill_switch=lambda: False)
+    loop.step(CapturedFrame(frame=arena_frame(player=(330.0, 270.0)), timestamp=1.0))
+    loop._prev_target = np.array([450.0, 270.0])
+    loop._prev_direction = np.array([1.0, 0.0])
+    loop.humanizer._velocity[:] = [300.0, -150.0]
+
+    # Simulate the user moving the mouse 120 px away externally.
+    act.pos = (LEFT + 210, TOP + 270)
+    loop.step(CapturedFrame(frame=arena_frame(player=(210.0, 270.0)), timestamp=1.02))
+    assert np.linalg.norm(loop._cursor_float_local - np.array([210.0, 270.0])) < 30.0
+    # Previous stale target at x=450 was cleared before planning.
+    assert loop._prev_target is not None and loop._prev_target[0] < 400.0

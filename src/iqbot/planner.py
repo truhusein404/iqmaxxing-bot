@@ -122,9 +122,13 @@ class Planner:
         self.height = self.y1 - self.y0
         self.player_radius = float(geometry.player_radius)
         self.ball_radius = float(geometry.ball_radius)
-        self.uncertain_margin_px = float(uncertain_margin_px)
+        self.scale = float(geometry.scale)
+        self.safety_margin_px = float(cfg.safety_margin_px) * self.scale
+        self.wall_clearance_px = float(cfg.wall_clearance_px) * self.scale
+        self.ring_radii = tuple(float(r) * self.scale for r in cfg.ring_radii)
+        self.uncertain_margin_px = float(uncertain_margin_px) * self.scale
         motion = actuation or ActuationSettings()
-        self.max_speed_px_s = float(motion.max_speed_px_s)
+        self.max_speed_px_s = float(motion.max_speed_px_s) * self.scale
         self.response_s = float(motion.response_s)
         requested_pad = (
             cfg.wall_pad_px
@@ -142,7 +146,7 @@ class Planner:
         lo = np.array([self.x0 + self.wall_pad, self.y0 + self.wall_pad], dtype=np.float64)
         hi = np.array([self.x1 - self.wall_pad, self.y1 - self.wall_pad], dtype=np.float64)
         points: list[np.ndarray] = [np.clip(p, lo, hi)]
-        for radius, n_angles in zip(cfg.ring_radii, cfg.ring_angles, strict=True):
+        for radius, n_angles in zip(self.ring_radii, cfg.ring_angles, strict=True):
             n = int(n_angles)
             angles = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
             ring = p[None, :] + float(radius) * np.column_stack((np.cos(angles), np.sin(angles)))
@@ -161,7 +165,7 @@ class Planner:
         # because its velocity is not known yet.
         radii = self.player_radius if player_radius is None else float(player_radius)
         ball_r = np.maximum(self.ball_radius, prediction.radii)
-        hit = radii + ball_r + self.cfg.safety_margin_px
+        hit = radii + ball_r + self.safety_margin_px
         hit = hit + np.where(prediction.confirmed, 0.0, self.uncertain_margin_px)
         return hit
 
@@ -216,7 +220,7 @@ class Planner:
             )
             ball_r = np.maximum(self.ball_radius, prediction.radii)
             phys_r = r_player + ball_r
-            hit_r = phys_r + self.cfg.safety_margin_px
+            hit_r = phys_r + self.safety_margin_px
             hit_r = hit_r + np.where(prediction.confirmed, 0.0, self.uncertain_margin_px)
             hit_parts.append(hit_r)
             phys_parts.append(phys_r)
@@ -228,7 +232,7 @@ class Planner:
                 s_pos = np.broadcast_to(arr[:, None, :2], (s_count, n_intervals + 1, 2)).copy()
                 s_valid = np.ones((s_count, n_intervals), dtype=bool)
                 s_phys = r_player + arr[:, 2]
-                s_hit = s_phys + self.cfg.safety_margin_px
+                s_hit = s_phys + self.safety_margin_px
                 path_parts.append(s_pos)
                 valid_parts.append(s_valid)
                 hit_parts.append(s_hit)
@@ -342,7 +346,7 @@ class Planner:
         # ranked half-field play the midline and the outer wall are the edges).
         dx = np.minimum(candidates[:, 0] - self.x0, self.x1 - candidates[:, 0])
         dy = np.minimum(candidates[:, 1] - self.y0, self.y1 - candidates[:, 1])
-        clearance = cfg.wall_clearance_px
+        clearance = self.wall_clearance_px
         wx = np.clip((clearance - dx) / clearance, 0.0, 1.0)
         wy = np.clip((clearance - dy) / clearance, 0.0, 1.0)
         corner = (dx < clearance) & (dy < clearance)
@@ -460,12 +464,14 @@ class Planner:
         closest = r0 + u[..., None] * seg
         distances = np.linalg.norm(closest, axis=-1)  # (K*8, B, R)
 
-        esc_radii = physical_radii + 0.5 * self.cfg.safety_margin_px
+        esc_radii = physical_radii + 0.5 * self.safety_margin_px
         valid_r = rem_valid[None, :, :]
         probe_hit = np.any(valid_r & (distances < esc_radii[None, :, None]), axis=(1, 2))
         probe_hit = probe_hit.reshape(k_count, 8)
         escape_ratio = np.mean(in_bounds & ~probe_hit, axis=1)  # (K,)
-        return self.cfg.escape_weight * (1.0 - escape_ratio)
+        # Only penalize when fewer than half (4/8) of escape directions remain open.
+        trap_severity = np.clip((0.5 - escape_ratio) / 0.5, 0.0, 1.0)
+        return self.cfg.escape_weight * trap_severity
 
     def plan(
         self,
@@ -580,7 +586,11 @@ class Planner:
                 previous_direction,
                 static_hazards,
             )
-            if prev_idx_in_extras is not None and cfg.target_hysteresis > 0.0:
+            if (
+                prev_idx_in_extras is not None
+                and cfg.target_hysteresis > 0.0
+                and float(np.linalg.norm(extras[prev_idx_in_extras] - center)) <= 20.0 * scale
+            ):
                 e_scores[prev_idx_in_extras] += cfg.target_hysteresis
             candidates = np.concatenate([base_plan.candidates, extras], axis=0)
             scores = np.concatenate([base_plan.scores, e_scores], axis=0)
@@ -622,9 +632,8 @@ class Planner:
         ):
             angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
             unit = np.column_stack((np.cos(angles), np.sin(angles)))
-            for rad in (10.0 * scale, 22.0 * scale):
-                ring = np.clip(base_plan.target[None, :] + rad * unit, lo, hi)
-                extras_list.extend(ring)
+            ring = np.clip(base_plan.target[None, :] + (12.0 * scale) * unit, lo, hi)
+            extras_list.extend(ring)
 
         if float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale:
             extras_list.append(center)
@@ -656,7 +665,7 @@ class Planner:
                 prev_idx_in_extras is not None
                 and cfg.target_hysteresis > 0.0
                 and not bool(e_hard[prev_idx_in_extras])
-                and float(e_clr[prev_idx_in_extras]) >= 6.0
+                and float(e_clr[prev_idx_in_extras]) >= 6.0 * scale
             ):
                 e_scores[prev_idx_in_extras] += cfg.target_hysteresis
             candidates = np.concatenate([base_plan.candidates, extras], axis=0)
@@ -678,7 +687,8 @@ class Planner:
             hit_radii = base_plan.hit_radii.copy()
             min_clearance = base_plan.min_clearance.copy()
 
-        # 2-ply escape-space lookahead when multiple hazards can trap the player.
+        # 2-ply escape-space lookahead only when multiple hazards threaten
+        # nearby (trap detection), keeping open-space planning fast and crisp.
         if (
             cfg.escape_weight > 0.0
             and hazards is not None
@@ -688,20 +698,19 @@ class Planner:
             safe_idx = np.flatnonzero(~hard_collision)
             pool = safe_idx if safe_idx.size > 0 else np.arange(candidates.shape[0])
             order = pool[np.argsort(scores[pool])[::-1]]
-            best_score = float(scores[order[0]])
-            # Evaluate at least top 10, expanding up to 16 for any candidate
-            # within escape_weight so an unevaluated candidate cannot overtake
-            # a penalized better candidate.
-            within = int(np.sum(scores[order] >= best_score - cfg.escape_weight))
-            k = min(order.size, max(min(10, order.size), min(16, within)))
-            eval_idx = order[:k]
-            esc_pen = self._escape_penalties(p, candidates, eval_idx, times, hazards)
-            scores[eval_idx] -= esc_pen
-            # Ensure unevaluated pool members cannot overtake an evaluated one
-            # solely because they skipped the escape check.
-            if k < order.size:
-                uneval = order[k:]
-                scores[uneval] = np.minimum(scores[uneval], float(np.min(scores[eval_idx])) - 1e-6)
+            top_idx = int(order[0])
+            if bool(hard_collision[top_idx]) or float(min_clearance[top_idx]) < 65.0 * scale:
+                best_score = float(scores[top_idx])
+                within = int(np.sum(scores[order] >= best_score - cfg.escape_weight))
+                k = min(order.size, max(min(6, order.size), min(8, within)))
+                eval_idx = order[:k]
+                esc_pen = self._escape_penalties(p, candidates, eval_idx, times, hazards)
+                scores[eval_idx] -= esc_pen
+                if k < order.size:
+                    uneval = order[k:]
+                    scores[uneval] = np.minimum(
+                        scores[uneval], float(np.min(scores[eval_idx])) - 1e-6
+                    )
 
         chosen = int(np.argmax(scores))
         return Plan(

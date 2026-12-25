@@ -207,19 +207,47 @@ def test_radius_tie_breaker_keeps_normal_and_giant_ball_ids() -> None:
 
 
 def test_wall_bounce_velocity_snaps_independently_per_axis() -> None:
-    tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=100.0))
+    tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=220.0))
     tracker.update([blob(630, 100)], 1.0)
-    # Moving right at +480 px/s, down at +120 px/s.
-    tracker.update([blob(638, 102)], 1.0 + DT60)
-    # Reverses on X (-480 px/s) after hitting right wall; Y keeps +120 px/s.
-    tracks = tracker.update([blob(630, 104)], 1.0 + 2 * DT60)
+    # Moving right at +480 px/s, down at +240 px/s.
+    tracker.update([blob(638, 104)], 1.0 + DT60)
+    # Reverses on X (-480 px/s) after hitting right wall; Y keeps +240 px/s.
+    tracks = tracker.update([blob(630, 108)], 1.0 + 2 * DT60)
     assert tracks[0].vx == pytest.approx(-480.0)
-    assert tracks[0].vy == pytest.approx(120.0)
+    assert tracks[0].vy == pytest.approx(240.0)
 
-    # Now reverse on Y as well (-300 px/s) while X continues left (-480 px/s).
-    tracks = tracker.update([blob(622, 99)], 1.0 + 3 * DT60)
+    # Now reverse on Y as well (-240 px/s) while X continues left (-480 px/s).
+    tracks = tracker.update([blob(622, 104)], 1.0 + 3 * DT60)
     assert tracks[0].vx == pytest.approx(-480.0)
-    assert tracks[0].vy == pytest.approx(-300.0)
+    assert tracks[0].vy == pytest.approx(-240.0)
+
+
+def test_bounce_snap_ignores_jitter_and_speed_spikes_and_scales_gates() -> None:
+    tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=220.0))
+    tracker.update([blob(100, 100)], 1.0)
+    tracker.update([blob(102, 100)], 1.0 + DT60)  # +120 px/s (< 220 snap threshold)
+    # Reversal to -120 px/s is below threshold -> EMA, not instant snap.
+    tracks = tracker.update([blob(100, 100)], 1.0 + 2 * DT60)
+    assert tracks[0].vx == pytest.approx(0.4 * -120.0 + 0.6 * 120.0)
+
+    # Mismatched magnitude ratio (> 2.2x) -> EMA, not snap.
+    tracker2 = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=220.0))
+    tracker2.update([blob(100, 100)], 1.0)
+    tracker2.update([blob(104, 100)], 1.0 + DT60)  # +240 px/s
+    tracks2 = tracker2.update([blob(94, 100)], 1.0 + 2 * DT60)  # -600 px/s (2.5x ratio)
+    assert tracks2[0].vx == pytest.approx(0.4 * -600.0 + 0.6 * 240.0)
+
+    # Very short frame interval (< 8 ms) does not snap on 1-px jitter.
+    tracker3 = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=220.0))
+    tracker3.update([blob(100, 100)], 1.0)
+    tracker3.update([blob(102, 100)], 1.0 + 0.005)  # +400 px/s
+    tracks3 = tracker3.update([blob(100, 100)], 1.0 + 0.010)  # -400 px/s, elapsed=0.005 < 0.008
+    assert tracks3[0].vx > -400.0
+
+    # Gate scales proportionally with canvas scale.
+    scaled = BallTracker(TrackingSettings(gate_px_at_60fps=65.0), scale=2.0)
+    assert scaled._gate_for_dt(DT60) == pytest.approx(130.0)
+    assert scaled._gate_for_dt(1.0 / 1000.0) == pytest.approx(40.0)
 
 
 def test_time_normalized_ema_matches_across_60_and_240_fps() -> None:

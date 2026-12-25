@@ -224,6 +224,11 @@ class Humanizer:
         self._response_mult = 1.0
         self._time_to_refresh = 0.0
 
+    def reset_velocity(self) -> None:
+        """Clear momentum after an external cursor jump."""
+
+        self._velocity[:] = 0.0
+
     def _refresh_motion(self) -> None:
         cfg = self.cfg
         self._speed_mult = 1.0 + float(self.rng.uniform(-cfg.speed_variation, cfg.speed_variation))

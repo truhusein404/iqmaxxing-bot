@@ -187,7 +187,7 @@ class BotLoop:
             if self.playfield.is_half
             else None
         )
-        self.tracker = BallTracker(config.tracking)
+        self.tracker = BallTracker(config.tracking, scale=self.geometry.scale)
         self.predictor = BallPredictor(config.prediction)
         self.planner = Planner(
             config.planner,
@@ -213,7 +213,7 @@ class BotLoop:
 
     # ------------------------------------------------------------------ mode helpers
     def _reset_runtime_state(self) -> None:
-        self.tracker = BallTracker(self.config.tracking)
+        self.tracker = BallTracker(self.config.tracking, scale=self.geometry.scale)
         self.humanizer.reset()
         self._prev_direction = None
         self._prev_target = None
@@ -234,8 +234,8 @@ class BotLoop:
             chosen = plan.chosen_index
             scale = float(self.geometry.scale)
             min_clr = float(plan.min_clearance[chosen])
-            hi = 90.0 * scale
-            lo = 15.0 * scale
+            hi = 75.0 * scale
+            lo = 25.0 * scale
             if bool(plan.hard_collision[chosen]) or min_clr <= lo:
                 raw = 1.0
             elif min_clr >= hi:
@@ -393,6 +393,24 @@ class BotLoop:
             player_radius = self._last_player_radius
             player_fallback = True
 
+        # Read cursor position once before planning so an external mouse jump
+        # clears stale target/heading/momentum immediately on this frame.
+        current_screen = self.actuator.position()
+        current_local = self._clamp_local(self._screen_to_local(current_screen))
+        if self._last_sent_screen is None:
+            self._cursor_float_local = current_local.copy()
+        else:
+            ext_jump = math.hypot(
+                current_screen[0] - self._last_sent_screen[0],
+                current_screen[1] - self._last_sent_screen[1],
+            )
+            if ext_jump > 1.5:
+                self._cursor_float_local = current_local.copy()
+            if ext_jump > 15.0:
+                self._prev_target = None
+                self._prev_direction = None
+                self.humanizer.reset_velocity()
+
         # 5) Candidate scoring and selection.
         t = time.perf_counter()
         static_hazards = (
@@ -447,31 +465,15 @@ class BotLoop:
         # so the servo still advances instead of stalling.
         dt_move = dt if dt is not None and dt > 0.0 else 1.0 / 60.0
         urgency = self._compute_urgency(plan, prediction, bool(static_hazards), dt_move)
+        base_speed = self.config.actuation.max_speed_px_s * self.geometry.scale
         modulated_target, speed, response = self.humanizer.modulate(
             plan.target,
-            self.config.actuation.max_speed_px_s,
+            base_speed,
             self.config.actuation.response_s,
             dt_move,
             urgency=urgency,
         )
         desired_local = self._clamp_local(np.asarray(modulated_target, dtype=np.float64))
-
-        current_screen = self.actuator.position()
-        # The game clamps the pointer to the playable area (the own half and
-        # its player box in ranked 1v1), so the servo starts from the clamped
-        # position - the same place the white player dot is actually drawn.
-        current_local = self._clamp_local(self._screen_to_local(current_screen))
-        # Preserve sub-pixel position across high-FPS frames, resyncing if the
-        # cursor moved externally (or on the very first step).
-        if (
-            self._last_sent_screen is None
-            or math.hypot(
-                current_screen[0] - self._last_sent_screen[0],
-                current_screen[1] - self._last_sent_screen[1],
-            )
-            > 1.5
-        ):
-            self._cursor_float_local = current_local.copy()
         if self.config.humanize.enabled:
             next_local = self._clamp_local(
                 self.humanizer.step_cursor(

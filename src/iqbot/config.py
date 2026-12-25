@@ -76,7 +76,7 @@ class TrackingSettings:
     radius_ema_alpha: float = 0.35
     reset_gap_s: float = 0.15
     uncertain_margin_px: float = 14.0
-    bounce_snap_speed_px_s: float = 100.0
+    bounce_snap_speed_px_s: float = 220.0
 
 
 @dataclass
@@ -116,10 +116,10 @@ class PlanningSettings:
     corner_penalty_multiplier: float = 2.0
     center_weight: float = 0.6
     continuity_weight: float = 0.25
-    target_hysteresis: float = 0.20
-    escape_weight: float = 6.0
+    target_hysteresis: float = 0.04
+    escape_weight: float = 0.8
     escape_probe_radius_px: float = 38.0
-    refine_tight_clearance_px: float = 55.0
+    refine_tight_clearance_px: float = 28.0
 
 
 @dataclass
@@ -144,12 +144,12 @@ class HumanizeSettings:
     speed_variation: float = 0.06
     response_variation: float = 0.10
     update_s: float = 0.25
-    inertia_s: float = 0.020
-    arc_strength: float = 0.08
-    calm_speed_scale: float = 0.78
-    panic_speed_scale: float = 1.25
-    panic_response_scale: float = 0.78
-    idle_settle_px: float = 5.0
+    inertia_s: float = 0.010
+    arc_strength: float = 0.04
+    calm_speed_scale: float = 0.92
+    panic_speed_scale: float = 1.35
+    panic_response_scale: float = 0.72
+    idle_settle_px: float = 3.0
 
 
 @dataclass

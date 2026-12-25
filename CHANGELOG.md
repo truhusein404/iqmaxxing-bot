@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.1 - 2026-12-26
+
+### Fixed
+- **Live-play responsiveness & paralysis fixes** (diagnosed from real replays):
+  - Scaled `Planner` ring radii, safety margin, uncertain margin, wall clearance, actuation speed cap, and `BallTracker` gates/bounce threshold by `geometry.scale` so high-DPI / enlarged arenas (e.g. 1.84x on 1440p) match logical game kinematics instead of moving at half speed.
+  - Retuned `target_hysteresis` (`0.20` -> `0.04`) and stopped calm hysteresis from freezing off-center targets, eliminating prolonged stuck-in-place stretches.
+  - Made 2-ply escape lookahead trap-only (`escape_weight` `6.0` -> `0.8`, penalizing only when `< 4/8` directions stay open and firing only under nearby multi-hazard threats), and trimmed precision refinement to a single 8-point ring below `28 px` clearance.
+  - Hardened per-axis wall-bounce velocity snap (`220 px/s`, `elapsed >= 8 ms`, elastic speed-ratio guard `0.45..2.2`) so 1-px centroid jitter never spikes velocity estimates.
+  - Reset stale target, heading, and cursor momentum on large external mouse jumps (`> 15 px`).
+  - Added a sanity warning in the quickstart wizard when a saved `arena.json` has a suspicious size or aspect ratio, defaulting to auto-detect instead of reusing it.
+  - Softened `humanize` inertia/arcs and sharpened panic responsiveness (`calm_speed_scale=0.92`, `panic_speed_scale=1.35`, `panic_response_scale=0.72`, `inertia_s=0.010`).
+
 ## 0.4.0 - 2026-12-26
 
 ### Added

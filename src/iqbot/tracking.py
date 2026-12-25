@@ -62,8 +62,9 @@ class Track:
 
 
 class BallTracker:
-    def __init__(self, cfg: TrackingSettings) -> None:
+    def __init__(self, cfg: TrackingSettings, *, scale: float = 1.0) -> None:
         self.cfg = cfg
+        self._scale = max(0.25, float(scale))
         self._tracks: list[Track] = []
         self._next_id = 1
         self._last_update_time: float | None = None
@@ -83,8 +84,14 @@ class BallTracker:
         # the association gate accordingly; floor it to absorb centroid jitter.
         dt = max(dt, 1e-4)
         scale = min(1.0, dt * 60.0)
-        gate = self.cfg.gate_px_at_60fps * scale
-        return float(np.clip(gate, self.cfg.min_gate_px, self.cfg.max_gate_px))
+        gate = self.cfg.gate_px_at_60fps * self._scale * scale
+        return float(
+            np.clip(
+                gate,
+                self.cfg.min_gate_px * self._scale,
+                self.cfg.max_gate_px * self._scale,
+            )
+        )
 
     def update(self, detections: Sequence[Blob], timestamp: float) -> list[Track]:
         cfg = self.cfg
@@ -158,21 +165,24 @@ class BallTracker:
                     # Time-normalized EMA so smoothing is consistent across FPS;
                     # equals cfg.velocity_ema_alpha exactly at 60 FPS (elapsed=1/60).
                     alpha_eff = 1.0 if a >= 1.0 else 1.0 - (1.0 - a) ** (elapsed * 60.0)
-                    snap = cfg.bounce_snap_speed_px_s
+                    snap = cfg.bounce_snap_speed_px_s * self._scale
+                    can_snap = snap > 0.0 and elapsed >= 0.008
                     if (
-                        snap > 0.0
+                        can_snap
                         and raw_vx * track.vx < 0.0
                         and abs(raw_vx) >= snap
                         and abs(track.vx) >= snap
+                        and 0.45 <= abs(raw_vx) / abs(track.vx) <= 2.2
                     ):
                         track.vx = raw_vx
                     else:
                         track.vx = alpha_eff * raw_vx + (1.0 - alpha_eff) * track.vx
                     if (
-                        snap > 0.0
+                        can_snap
                         and raw_vy * track.vy < 0.0
                         and abs(raw_vy) >= snap
                         and abs(track.vy) >= snap
+                        and 0.45 <= abs(raw_vy) / abs(track.vy) <= 2.2
                     ):
                         track.vy = raw_vy
                     else:
