@@ -134,6 +134,8 @@ class ActuationSettings:
     mode: str = "absolute"  # "absolute" (recommended) or "relative"
     max_speed_px_s: float = 650.0
     response_s: float = 0.045
+    in_game_sensitivity: float = 1.0
+    smooth_hz: int = 240
 
 
 @dataclass
@@ -144,12 +146,13 @@ class HumanizeSettings:
     speed_variation: float = 0.06
     response_variation: float = 0.10
     update_s: float = 0.25
-    inertia_s: float = 0.010
-    arc_strength: float = 0.04
+    inertia_s: float = 0.022
+    arc_strength: float = 0.05
     calm_speed_scale: float = 0.92
-    panic_speed_scale: float = 1.35
-    panic_response_scale: float = 0.72
+    panic_speed_scale: float = 1.45
+    panic_response_scale: float = 0.65
     idle_settle_px: float = 3.0
+    target_smooth_s: float = 0.025
 
 
 @dataclass
@@ -295,6 +298,14 @@ class BotConfig:
             errors.append("actuation.max_speed_px_s must be > 0")
         if a.response_s < 0:
             errors.append("actuation.response_s must be >= 0")
+        if not 0.0 < a.in_game_sensitivity <= 20.0:
+            errors.append("actuation.in_game_sensitivity must be in (0, 20]")
+        if (
+            isinstance(a.smooth_hz, bool)
+            or not isinstance(a.smooth_hz, int)
+            or not (0 <= a.smooth_hz <= 1000)
+        ):
+            errors.append("actuation.smooth_hz must be an integer in [0, 1000]")
 
         if h.jitter_px < 0 or h.jitter_correlation_s <= 0 or h.update_s <= 0:
             errors.append("humanize jitter/time settings are invalid")
@@ -314,6 +325,8 @@ class BotConfig:
             errors.append("humanize.panic_response_scale must be in (0, 2]")
         if h.idle_settle_px < 0:
             errors.append("humanize.idle_settle_px must be >= 0")
+        if h.target_smooth_s < 0:
+            errors.append("humanize.target_smooth_s must be >= 0")
 
         if c.backend not in VALID_CAPTURE_BACKENDS:
             errors.append("capture.backend must be 'auto', 'dxcam', 'bettercam' or 'mss'")

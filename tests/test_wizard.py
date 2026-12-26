@@ -24,12 +24,13 @@ def test_wizard_reuses_existing_calibration_and_defaults(tmp_path: Path, monkeyp
     _save_valid_arena(arena, monitor)
     monkeypatch.setattr(wizard, "enumerate_monitors", lambda: [monitor])
 
-    # Enter, Enter, Enter -> default right_half, reuse existing, no replay.
-    answers = iter(["", "", ""])
+    # Enter, Enter, Enter, Enter -> default right_half, sens 1.0, reuse existing, no replay.
+    answers = iter(["", "", "", ""])
     captured: dict = {}
 
     def fake_runner(cfg, cal, arena_path, replay_path, record_frames, countdown) -> int:
         captured["mode"] = cfg.playfield.mode
+        captured["sens"] = cfg.actuation.in_game_sensitivity
         captured["cal"] = cal
         captured["replay_path"] = replay_path
         return 0
@@ -45,6 +46,7 @@ def test_wizard_reuses_existing_calibration_and_defaults(tmp_path: Path, monkeyp
     )
     assert rc == 0
     assert captured["mode"] == "right_half"
+    assert captured["sens"] == 1.0
     assert captured["cal"].rect.width == 660
     assert captured["replay_path"] is None
 
@@ -62,13 +64,14 @@ def test_wizard_solo_bande_and_auto_fallback_to_manual(tmp_path: Path, monkeypat
     monkeypatch.setattr(wizard, "auto_calibrate", fail_auto)
     monkeypatch.setattr(wizard, "run_manual_calibration", lambda *a, **k: manual_cal)
 
-    # Mode=2 (Solo), Wall=2 (BANDE), Cal=1 (Auto -> fails), Switch manual=y, Replay=y
-    answers = iter(["2", "2", "1", "y", "y"])
+    # Mode=2 (Solo), Wall=2 (BANDE), Sens=0.5, Cal=1 (Auto -> fails), Switch manual=y, Replay=y
+    answers = iter(["2", "2", "0.5", "1", "y", "y"])
     captured: dict = {}
 
     def fake_runner(cfg, cal, arena_path, replay_path, record_frames, countdown) -> int:
         captured["mode"] = cfg.playfield.mode
         captured["bounce"] = cfg.prediction.bounce_mode
+        captured["sens"] = cfg.actuation.in_game_sensitivity
         captured["cal"] = cal
         captured["replay_path"] = replay_path
         return 0
@@ -83,6 +86,7 @@ def test_wizard_solo_bande_and_auto_fallback_to_manual(tmp_path: Path, monkeypat
     assert rc == 0
     assert captured["mode"] == "full"
     assert captured["bounce"] == "bounce"
+    assert captured["sens"] == 0.5
     assert captured["cal"].method == "manual"
     assert captured["replay_path"] is not None
     assert arena.is_file()
@@ -108,8 +112,8 @@ def test_wizard_warns_and_defaults_to_auto_for_suspicious_calibration(
     )
 
     messages: list[str] = []
-    # Enter (right_half), Enter (defaults to 2 = Auto-detect!), Enter (no replay)
-    answers = iter(["", "", ""])
+    # Enter (right_half), Enter (sens 1.0), Enter (defaults to 2 = Auto-detect!), Enter (no replay)
+    answers = iter(["", "", "", ""])
     captured: dict = {}
 
     def fake_runner(cfg, cal, arena_path, replay_path, record_frames, countdown) -> int:

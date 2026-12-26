@@ -253,3 +253,49 @@ def test_humanizer_step_cursor_curves_when_calm_and_snaps_when_urgent() -> None:
     assert max_lat_calm > 1.0
     assert max_lat_panic < 1e-6
     assert pos_p[0] > pos_c[0]
+
+
+def test_win32_actuator_move_relative_skips_zero_and_sends_delta() -> None:
+    act = _bare_actuator("absolute", Rect(0, 0, 1920, 1080))
+    calls: list[tuple[int, int, int]] = []
+
+    def fake_send(dx: int, dy: int, flags: int) -> tuple[int, int]:
+        calls.append((dx, dy, flags))
+        return (500 + dx, 500 + dy)
+
+    act._send = fake_send  # type: ignore[method-assign]
+    act._last_position = (500, 500)
+    assert act.move_relative(0.2, -0.3) == (500, 500)
+    assert calls == []
+    assert act.move_relative(12.6, -4.4) == (513, 496)
+    assert calls == [(13, -4, MOUSEEVENTF_MOVE)]
+
+
+def test_humanizer_target_smoothing_prevents_instant_jump() -> None:
+    cfg = HumanizeSettings(enabled=True, inertia_s=0.005, target_smooth_s=0.04, arc_strength=0.0)
+    h = Humanizer(cfg, seed=1)
+    # Prime filtered target at (100, 100).
+    p = h.step_cursor((100.0, 100.0), (100.0, 100.0), 0.01, 650.0, 0.045, urgency=0.0)
+    # Sudden target jump to (200, 100) should filter smoothly over several ticks.
+    p = h.step_cursor(p, (200.0, 100.0), 0.004, 650.0, 0.045, urgency=0.0)
+    assert h._filtered_target is not None
+    assert 100.0 < h._filtered_target[0] < 130.0
+    assert p[0] > 100.0
+
+
+def test_cursor_pacer_ticks_pauses_and_stops() -> None:
+    import time
+
+    from iqbot.actuation import CursorPacer
+
+    ticks: list[float] = []
+    pacer = CursorPacer(200, lambda dt: ticks.append(dt))
+    pacer.start()
+    time.sleep(0.06)
+    assert len(ticks) >= 3
+    pacer.set_active(False)
+    time.sleep(0.01)
+    count_paused = len(ticks)
+    time.sleep(0.05)
+    assert len(ticks) == count_paused
+    pacer.stop()

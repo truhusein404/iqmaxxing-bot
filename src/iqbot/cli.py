@@ -170,6 +170,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_run.add_argument(
+        "--sensitivity",
+        type=float,
+        default=None,
+        help=(
+            "In-game mouse sensitivity override (default: config [actuation].in_game_sensitivity; "
+            "values != 1.0 switch to closed-loop relative tracking for pointer lock)"
+        ),
+    )
+    p_run.add_argument(
         "--countdown",
         type=float,
         default=2.0,
@@ -372,12 +381,14 @@ def _run_with_calibration(
         playfield.cursor_y_max,
     )
     logger.info(
-        "Radii: ball=%.2fpx player=%.2fpx safety=%.1fpx; backend request=%s; "
+        "Radii: ball=%.2fpx player=%.2fpx safety=%.1fpx; backend=%s; sens=%.2g; smooth_hz=%d; "
         "ESC=stop F6=pause F7=mode F10=replay",
         geometry.ball_radius,
         geometry.player_radius,
         cfg.planner.safety_margin_px,
         cfg.capture.backend,
+        cfg.actuation.in_game_sensitivity,
+        cfg.actuation.smooth_hz,
     )
 
     if not _countdown(float(countdown)):
@@ -425,6 +436,9 @@ def _cmd_run(args: argparse.Namespace, cfg: BotConfig) -> int:
         cfg.capture.backend = args.backend
     if args.playfield:
         cfg.playfield.mode = args.playfield
+    if args.sensitivity is not None:
+        cfg.actuation.in_game_sensitivity = float(args.sensitivity)
+        cfg.validate()
     replay_path: Path | None = None
     if args.record is not None:
         replay_path = default_replay_path() if args.record == "auto" else Path(args.record)

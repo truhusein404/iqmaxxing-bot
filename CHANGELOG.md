@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 - 2026-12-26
+
+### Added
+- **240 Hz background cursor pacer (`CursorPacer`)**: Smoothly interpolates cursor motion at `smooth_hz = 240` between lower-FPS screen captures for silky-smooth, human-like movement.
+- **Urgency-adaptive target low-pass smoothing (`[humanize].target_smooth_s`)**: Eliminates frame-to-frame stair-stepping while snapping tightly in emergencies. Smoothly eases wrist-arc curvature bias over time.
+- **Any in-game mouse sensitivity support**: Added `[actuation].in_game_sensitivity`, `--sensitivity`, and a quickstart wizard prompt. Values `!= 1.0` automatically switch to closed-loop relative actuation with online gain calibration (supports browser pointer lock).
+- **Runtime pointer-lock / sensitivity warning**: In `1.0` mode, logs a clear warning if the cursor/player fails to respond for 30+ frames.
+- **High-zoom 2x-stride vision fast path**: When `expected_ball_radius >= 18` and telegraphs are disabled, scans red hazards at half resolution and maps blobs back to full-frame coordinates for much lower vision latency.
+- **Outer emergency escape ring (`180 * scale`)**: Added in `refine_plan` when all 63 inner candidates collide during dense waves.
+
+### Fixed
+- **Async `SendInput` false external-jump resets**: Compares cursor reads against both the returned position and the last commanded target pixel so OS injection lag never wipes velocity momentum or targets.
+
 ## 0.4.1 - 2026-12-26
 
 ### Fixed

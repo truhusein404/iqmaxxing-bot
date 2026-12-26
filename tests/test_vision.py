@@ -422,3 +422,27 @@ def test_extract_telegraphs_opt_in_detects_hollow_ring_only() -> None:
     assert tel.cx == pytest.approx(120.0, abs=2.0)
     assert tel.cy == pytest.approx(120.0, abs=2.0)
     assert tel.radius == pytest.approx(28.0, abs=3.0)
+
+
+def test_extract_frame_high_zoom_2x_stride_fast_path_accuracy() -> None:
+    cfg = VisionSettings(detect_telegraphs=False)
+    frame = _frame(1200, 980)
+    _draw_ball(frame, 420, 310, 22)
+    _draw_ball(frame, 880, 620, 22)
+    _draw_player(frame, 600, 490, 11)
+    det = extract_frame(
+        frame,
+        cfg,
+        expected_ball_radius=22.0,
+        expected_player_radius=11.0,
+        fallback_player=(600.0, 490.0),
+    )
+    assert len(det.hazards) == 2
+    by_x = sorted(det.hazards, key=lambda b: b.cx)
+    assert by_x[0].cx == pytest.approx(420.0, abs=2.0)
+    assert by_x[0].cy == pytest.approx(310.0, abs=2.0)
+    assert by_x[0].radius == pytest.approx(22.0, abs=2.5)
+    assert by_x[1].cx == pytest.approx(880.0, abs=2.0)
+    assert by_x[1].cy == pytest.approx(620.0, abs=2.0)
+    assert det.player is not None and not det.player.fallback
+    assert det.player.x == pytest.approx(600.0, abs=1.5)

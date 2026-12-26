@@ -614,26 +614,67 @@ def extract_frame(
         telegraphs: list[TelegraphZone] = []
     else:
         hazard_roi = frame if full_hazard else frame[hy0:hy1, hx0:hx1]
-        r_mask = red_mask(hazard_roi, cfg)
-        hazards = extract_blobs(
-            r_mask,
-            cfg.min_blob_area,
-            edge_radius=expected_ball_radius,
-            origin=(hx0, hy0),
-            full_shape=(frame_h, frame_w),
-            split_merged=cfg.split_merged_blobs,
+        use_stride = (
+            expected_ball_radius >= 18.0
+            and not cfg.detect_telegraphs
+            and (hx1 - hx0) >= 64
+            and (hy1 - hy0) >= 64
         )
-        telegraphs = (
-            extract_telegraphs(
-                frame,
-                cfg,
-                expected_ball_radius=expected_ball_radius,
-                bounds=None if full_hazard else (hx0, hy0, hx1, hy1),
-                solid_mask=r_mask,
+        if use_stride:
+            sub_roi = hazard_roi[::2, ::2]
+            r_mask = red_mask(sub_roi, cfg)
+            sub_blobs = extract_blobs(
+                r_mask,
+                max(5, cfg.min_blob_area // 4),
+                edge_radius=expected_ball_radius * 0.5,
+                origin=(0, 0),
+                full_shape=(sub_roi.shape[0], sub_roi.shape[1]),
+                split_merged=cfg.split_merged_blobs,
             )
-            if cfg.detect_telegraphs
-            else []
-        )
+            hazards: list[Blob] = []
+            for b in sub_blobs:
+                g_left = hx0 + b.left * 2
+                g_top = hy0 + b.top * 2
+                g_w = max(1, b.width * 2)
+                g_h = max(1, b.height * 2)
+                touches_edge = (
+                    g_left <= 0 or g_top <= 0 or g_left + g_w >= frame_w or g_top + g_h >= frame_h
+                )
+                hazards.append(
+                    Blob(
+                        cx=hx0 + b.cx * 2.0,
+                        cy=hy0 + b.cy * 2.0,
+                        area=b.area * 4,
+                        radius=float(expected_ball_radius) if touches_edge else b.radius * 2.0,
+                        left=g_left,
+                        top=g_top,
+                        width=g_w,
+                        height=g_h,
+                        touches_edge=touches_edge,
+                    )
+                )
+            telegraphs: list[TelegraphZone] = []
+        else:
+            r_mask = red_mask(hazard_roi, cfg)
+            hazards = extract_blobs(
+                r_mask,
+                cfg.min_blob_area,
+                edge_radius=expected_ball_radius,
+                origin=(hx0, hy0),
+                full_shape=(frame_h, frame_w),
+                split_merged=cfg.split_merged_blobs,
+            )
+            telegraphs = (
+                extract_telegraphs(
+                    frame,
+                    cfg,
+                    expected_ball_radius=expected_ball_radius,
+                    bounds=None if full_hazard else (hx0, hy0, hx1, hy1),
+                    solid_mask=r_mask,
+                )
+                if cfg.detect_telegraphs
+                else []
+            )
     player = _extract_player_fast(
         frame,
         cfg,

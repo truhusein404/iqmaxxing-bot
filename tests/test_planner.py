@@ -780,3 +780,25 @@ def test_refine_plan_calm_far_prev_target_returns_to_center() -> None:
     base = planner.plan(player, empty)
     refined = planner.refine_plan(player, empty, base, previous_target=far_prev)
     np.testing.assert_allclose(refined.target, [330.0, 270.0])
+
+
+def test_refine_plan_adds_outer_emergency_ring_when_all_inner_collide() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(25.0, 65.0),
+        ring_angles=(8, 8),
+        safety_margin_px=10.0,
+        escape_weight=0.0,
+    )
+    planner = Planner(cfg, g)
+    player = np.array([330.0, 270.0])
+    # Huge giant ball covering the player and inner 65 px ring.
+    giant = track(330.0, 270.0, radius=75.0)
+    pred = predict([giant], horizon=0.2, step=0.05)
+    base = planner.plan(player, pred)
+    assert base.hard_collision.all()
+    refined = planner.refine_plan(player, pred, base)
+    # 17 base + 8 tight polish + 8 outer emergency (180 px) + 0 center (already near center)
+    assert refined.candidates.shape[0] > base.candidates.shape[0] + 8
+    max_dist = float(np.max(np.linalg.norm(refined.candidates - player, axis=1)))
+    assert max_dist == pytest.approx(180.0, abs=1.0)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -11,7 +12,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .actuation import ActuationError, CursorActuator, Humanizer, damped_step
+from .actuation import (
+    ActuationError,
+    CursorActuator,
+    CursorPacer,
+    Humanizer,
+    Win32Actuator,
+    damped_step,
+)
 from .capture import CaptureBackend, CapturedFrame, CaptureError
 from .config import BotConfig
 from .geometry import ArenaCalibration, ArenaGeometry, resolve_geometry
@@ -151,6 +159,7 @@ class BotLoop:
         humanizer_seed: int | None = None,
         log_every_s: float = 2.0,
         logger_: logging.Logger | None = None,
+        enable_pacer: bool | None = None,
     ) -> None:
         self.capture = capture
         self.actuator = actuator
@@ -210,16 +219,102 @@ class BotLoop:
         self._last_cursor_local = self._clamp_local(self._screen_to_local(cursor))
         self._cursor_float_local = self._last_cursor_local.copy()
         self._last_sent_screen: tuple[int, int] | None = None
+        self._last_commanded_screen: tuple[int, int] | None = None
+
+        # Custom sensitivity (closed-loop relative mode for pointer lock / != 1.0).
+        sens = float(config.actuation.in_game_sensitivity)
+        self._custom_sensitivity = abs(sens - 1.0) > 1e-6
+        self._nominal_sensitivity = sens
+        self._effective_gain = sens
+        self._rel_rem = np.zeros((2,), dtype=np.float64)
+        self._sent_mouse_accum = np.zeros((2,), dtype=np.float64)
+        self._prev_obs_player: np.ndarray | None = None
+        self._missed_player_frames = 0
+
+        # Background 240 Hz cursor pacer state.
+        if enable_pacer is None:
+            self._use_pacer = isinstance(actuator, Win32Actuator) and config.actuation.smooth_hz > 0
+        else:
+            self._use_pacer = bool(enable_pacer) and config.actuation.smooth_hz > 0
+        self._motion_lock = threading.Lock()
+        self._pacer_running = False
+        self._pacer_goal: tuple[np.ndarray, float, float, float] | None = None
+
+        # Runtime warning if cursor/player stops responding (e.g. pointer lock at sens != 1).
+        self._unresponsive_frames = 0
+        self._last_unresponsive_warn = 0.0
+        self._prev_check_screen: tuple[int, int] | None = None
+        self._prev_check_player: np.ndarray | None = None
 
     # ------------------------------------------------------------------ mode helpers
     def _reset_runtime_state(self) -> None:
-        self.tracker = BallTracker(self.config.tracking, scale=self.geometry.scale)
-        self.humanizer.reset()
-        self._prev_direction = None
-        self._prev_target = None
-        self._prev_frame_ts = None
-        self._urgency = 0.0
-        self._last_sent_screen = None
+        with self._motion_lock:
+            self.tracker = BallTracker(self.config.tracking, scale=self.geometry.scale)
+            self.humanizer.reset()
+            self._prev_direction = None
+            self._prev_target = None
+            self._prev_frame_ts = None
+            self._urgency = 0.0
+            self._last_sent_screen = None
+            self._last_commanded_screen = None
+            self._pacer_goal = None
+            self._rel_rem[:] = 0.0
+            self._sent_mouse_accum[:] = 0.0
+            self._prev_obs_player = None
+            self._missed_player_frames = 0
+            self._unresponsive_frames = 0
+            self._prev_check_screen = None
+            self._prev_check_player = None
+
+    def _send_local_step(self, prev_local: np.ndarray, next_local: np.ndarray) -> tuple[int, int]:
+        """Dispatch one local cursor step (absolute 1:1 or closed-loop relative)."""
+
+        if self._custom_sensitivity and hasattr(self.actuator, "move_relative"):
+            dot_step = next_local - prev_local
+            gain = max(0.05, float(self._effective_gain))
+            mouse_f = dot_step / gain + self._rel_rem
+            ix = round(float(mouse_f[0]))
+            iy = round(float(mouse_f[1]))
+            self._rel_rem[0] = float(mouse_f[0]) - ix
+            self._rel_rem[1] = float(mouse_f[1]) - iy
+            self._sent_mouse_accum[0] += ix
+            self._sent_mouse_accum[1] += iy
+            actual = self.actuator.move_relative(ix, iy)  # type: ignore[attr-defined]
+            self._last_sent_screen = actual
+            self._last_cursor_local = next_local.copy()
+            return actual
+
+        target_screen = (
+            self.rect.left + float(next_local[0]),
+            self.rect.top + float(next_local[1]),
+        )
+        self._last_commanded_screen = (round(target_screen[0]), round(target_screen[1]))
+        actual_screen = self.actuator.move_to_screen(*target_screen)
+        self._last_sent_screen = actual_screen
+        self._last_cursor_local = self._clamp_local(self._screen_to_local(actual_screen))
+        return actual_screen
+
+    def _pacer_tick(self, dt: float) -> None:
+        """Advance the cursor smoothly between vision frames on the pacer thread."""
+
+        with self._motion_lock:
+            goal = self._pacer_goal
+            if goal is None:
+                return
+            desired_local, speed, response, urgency = goal
+            prev_local = self._cursor_float_local.copy()
+            if self.config.humanize.enabled:
+                next_local = self._clamp_local(
+                    self.humanizer.step_cursor(
+                        prev_local, desired_local, dt, speed, response, urgency=urgency
+                    )
+                )
+            else:
+                next_local = self._clamp_local(
+                    damped_step(prev_local, desired_local, dt, speed, response)
+                )
+            self._cursor_float_local = next_local.copy()
+            self._send_local_step(prev_local, next_local)
 
     def _compute_urgency(
         self,
@@ -350,12 +445,21 @@ class BotLoop:
 
         # 1) Vision masks + blob extraction.
         t = time.perf_counter()
+        fb_player: tuple[float, float] | None = self._fallback_local()
+        if self._custom_sensitivity:
+            if self._missed_player_frames >= 3:
+                fb_player = None
+            else:
+                fb_player = (
+                    float(self._cursor_float_local[0]),
+                    float(self._cursor_float_local[1]),
+                )
         detections = extract_frame(
             frame,
             self.config.vision,
             expected_ball_radius=self.geometry.ball_radius,
             expected_player_radius=self.geometry.player_radius,
-            fallback_player=self._fallback_local(),
+            fallback_player=fb_player,
             fallback_radius=self._last_player_radius,
             player_bounds=self._player_bounds,
             hazard_bounds=self._hazard_bounds,
@@ -389,27 +493,62 @@ class BotLoop:
                 self._last_player_radius = player_radius
         else:
             # Defensive: extract_frame normally returns the fallback itself.
-            player_pos = self._last_cursor_local.copy()
+            player_pos = (
+                self._cursor_float_local.copy()
+                if self._custom_sensitivity
+                else self._last_cursor_local.copy()
+            )
             player_radius = self._last_player_radius
             player_fallback = True
 
+        # Custom sensitivity: re-sync dot position and calibrate gain online.
+        if self._custom_sensitivity:
+            with self._motion_lock:
+                if not player_fallback:
+                    self._missed_player_frames = 0
+                    self._cursor_float_local = self._clamp_local(player_pos)
+                    if self._prev_obs_player is not None:
+                        sent_sq = float(np.dot(self._sent_mouse_accum, self._sent_mouse_accum))
+                        if sent_sq >= 16.0:
+                            obs_delta = player_pos - self._prev_obs_player
+                            proj_gain = float(np.dot(obs_delta, self._sent_mouse_accum)) / sent_sq
+                            nom = self._nominal_sensitivity
+                            if 0.25 * nom <= proj_gain <= 3.0 * nom:
+                                updated = 0.15 * proj_gain + 0.85 * self._effective_gain
+                                self._effective_gain = float(
+                                    min(max(updated, 0.35 * nom), 2.5 * nom)
+                                )
+                            self._sent_mouse_accum[:] = 0.0
+                    self._prev_obs_player = player_pos.copy()
+                else:
+                    self._missed_player_frames += 1
+
         # Read cursor position once before planning so an external mouse jump
         # clears stale target/heading/momentum immediately on this frame.
+        # Ignore async SendInput lag by comparing against both the returned
+        # cursor position and the last commanded target pixel.
         current_screen = self.actuator.position()
         current_local = self._clamp_local(self._screen_to_local(current_screen))
-        if self._last_sent_screen is None:
-            self._cursor_float_local = current_local.copy()
-        else:
-            ext_jump = math.hypot(
-                current_screen[0] - self._last_sent_screen[0],
-                current_screen[1] - self._last_sent_screen[1],
-            )
-            if ext_jump > 1.5:
-                self._cursor_float_local = current_local.copy()
-            if ext_jump > 15.0:
-                self._prev_target = None
-                self._prev_direction = None
-                self.humanizer.reset_velocity()
+        if not self._custom_sensitivity:
+            with self._motion_lock:
+                if self._last_sent_screen is None and self._last_commanded_screen is None:
+                    self._cursor_float_local = current_local.copy()
+                else:
+                    refs = [
+                        r
+                        for r in (self._last_sent_screen, self._last_commanded_screen)
+                        if r is not None
+                    ]
+                    ext_jump = min(
+                        math.hypot(current_screen[0] - r[0], current_screen[1] - r[1]) for r in refs
+                    )
+                    if ext_jump > 1.5 and not self._pacer_running:
+                        self._cursor_float_local = current_local.copy()
+                    if ext_jump > 15.0:
+                        self._cursor_float_local = current_local.copy()
+                        self._prev_target = None
+                        self._prev_direction = None
+                        self.humanizer.reset_velocity()
 
         # 5) Candidate scoring and selection.
         t = time.perf_counter()
@@ -474,35 +613,75 @@ class BotLoop:
             urgency=urgency,
         )
         desired_local = self._clamp_local(np.asarray(modulated_target, dtype=np.float64))
-        if self.config.humanize.enabled:
-            next_local = self._clamp_local(
-                self.humanizer.step_cursor(
-                    self._cursor_float_local,
-                    desired_local,
-                    dt_move,
-                    speed,
-                    response,
-                    urgency=urgency,
+        if self._pacer_running:
+            with self._motion_lock:
+                self._pacer_goal = (desired_local.copy(), float(speed), float(response), urgency)
+                actual_screen = (
+                    self._last_sent_screen if self._last_sent_screen is not None else current_screen
                 )
-            )
         else:
-            next_local = self._clamp_local(
-                damped_step(
-                    self._cursor_float_local,
-                    desired_local,
-                    dt_move,
-                    speed,
-                    response,
-                )
-            )
-        self._cursor_float_local = next_local.copy()
-        target_screen = (
-            self.rect.left + float(next_local[0]),
-            self.rect.top + float(next_local[1]),
-        )
-        actual_screen = self.actuator.move_to_screen(*target_screen)
-        self._last_sent_screen = actual_screen
-        self._last_cursor_local = self._clamp_local(self._screen_to_local(actual_screen))
+            with self._motion_lock:
+                prev_local = self._cursor_float_local.copy()
+                if self.config.humanize.enabled:
+                    next_local = self._clamp_local(
+                        self.humanizer.step_cursor(
+                            prev_local,
+                            desired_local,
+                            dt_move,
+                            speed,
+                            response,
+                            urgency=urgency,
+                        )
+                    )
+                else:
+                    next_local = self._clamp_local(
+                        damped_step(
+                            prev_local,
+                            desired_local,
+                            dt_move,
+                            speed,
+                            response,
+                        )
+                    )
+                self._cursor_float_local = next_local.copy()
+                actual_screen = self._send_local_step(prev_local, next_local)
+
+        # Runtime check for pointer-lock / sensitivity != 1.0 mismatch.
+        if not self._custom_sensitivity:
+            want_dist = float(np.linalg.norm(desired_local - current_local))
+            moved = False
+            if want_dist > 12.0 * self.geometry.scale:
+                if self._prev_check_screen is not None:
+                    sd = math.hypot(
+                        current_screen[0] - self._prev_check_screen[0],
+                        current_screen[1] - self._prev_check_screen[1],
+                    )
+                    if sd >= 1.5:
+                        moved = True
+                if not moved and not player_fallback and self._prev_check_player is not None:
+                    pd = float(np.linalg.norm(player_pos - self._prev_check_player))
+                    if pd >= 1.5:
+                        moved = True
+                if moved:
+                    self._unresponsive_frames = 0
+                else:
+                    self._unresponsive_frames += 1
+                    now_perf = time.perf_counter()
+                    if (
+                        self._unresponsive_frames >= 30
+                        and now_perf - self._last_unresponsive_warn >= 5.0
+                    ):
+                        self._last_unresponsive_warn = now_perf
+                        self.log.warning(
+                            "Cursor/player is not moving as expected. If your in-game mouse "
+                            "sensitivity is not 1.0 (pointer lock active), either set in-game "
+                            "sensitivity to 1.0 or set your sensitivity in the wizard / "
+                            "--sensitivity."
+                        )
+            else:
+                self._unresponsive_frames = 0
+            self._prev_check_screen = current_screen
+            self._prev_check_player = player_pos.copy() if not player_fallback else None
         timings["actuation_ms"] = (time.perf_counter() - t) * 1000.0
         timings["total_ms"] = (time.perf_counter() - total_start) * 1000.0
 
@@ -547,67 +726,86 @@ class BotLoop:
         prev_mode = False
         prev_save = False
 
-        while max_frames is None or processed < max_frames:
-            if self.kill_switch():
-                self.log.info("Kill switch pressed (ESC) - stopping.")
-                break
+        pacer: CursorPacer | None = None
+        if self._use_pacer:
+            pacer = CursorPacer(
+                self.config.actuation.smooth_hz,
+                self._pacer_tick,
+                kill_switch=self.kill_switch,
+            )
+            self._pacer_running = True
+            pacer.start()
 
-            if self.pause_switch is not None:
-                pause_down = bool(self.pause_switch())
-                if pause_down and not prev_pause:
-                    self.paused = not self.paused
-                    if self.paused:
-                        self.log.info("Paused (F6 to resume, ESC to stop).")
-                    else:
-                        self._reset_runtime_state()
-                        self.log.info("Resumed.")
-                prev_pause = pause_down
+        try:
+            while max_frames is None or processed < max_frames:
+                if self.kill_switch():
+                    self.log.info("Kill switch pressed (ESC) - stopping.")
+                    break
 
-            if self.mode_switch is not None:
-                mode_down = bool(self.mode_switch())
-                if mode_down and not prev_mode:
-                    self.cycle_playfield_mode()
-                prev_mode = mode_down
+                if self.pause_switch is not None:
+                    pause_down = bool(self.pause_switch())
+                    if pause_down and not prev_pause:
+                        self.paused = not self.paused
+                        if self.paused:
+                            if pacer is not None:
+                                pacer.set_active(False)
+                            self.log.info("Paused (F6 to resume, ESC to stop).")
+                        else:
+                            self._reset_runtime_state()
+                            if pacer is not None:
+                                pacer.set_active(True)
+                            self.log.info("Resumed.")
+                    prev_pause = pause_down
 
-            if self.save_replay_switch is not None:
-                save_down = bool(self.save_replay_switch())
-                if save_down and not prev_save:
-                    self.save_replay()
-                prev_save = save_down
+                if self.mode_switch is not None:
+                    mode_down = bool(self.mode_switch())
+                    if mode_down and not prev_mode:
+                        self.cycle_playfield_mode()
+                    prev_mode = mode_down
 
-            if self.paused:
-                time.sleep(0.02)
-                continue
+                if self.save_replay_switch is not None:
+                    save_down = bool(self.save_replay_switch())
+                    if save_down and not prev_save:
+                        self.save_replay()
+                    prev_save = save_down
 
-            t_cap = time.perf_counter()
-            try:
-                captured = capture.grab()
-            except CaptureError as exc:
-                raise BotError(f"Capture failed: {exc}") from exc
-            capture_ms = (time.perf_counter() - t_cap) * 1000.0
+                if self.paused:
+                    time.sleep(0.02)
+                    continue
 
-            if captured is None:
-                self.stats.skipped_frames += 1
-                # A blocking DXcam call only returns None on shutdown; avoid a
-                # hot spin in case a backend keeps doing it.
-                time.sleep(0.0005)
-                continue
-            if self.kill_switch():
-                self.log.info("Kill switch pressed (ESC) - stopping.")
-                break
+                t_cap = time.perf_counter()
+                try:
+                    captured = capture.grab()
+                except CaptureError as exc:
+                    raise BotError(f"Capture failed: {exc}") from exc
+                capture_ms = (time.perf_counter() - t_cap) * 1000.0
 
-            try:
-                outcome = self.step(captured, capture_ms=capture_ms)
-            except ActuationError as exc:
-                raise BotError(f"Cursor actuation failed: {exc}") from exc
-            if outcome is None:
-                continue
-            processed += 1
+                if captured is None:
+                    self.stats.skipped_frames += 1
+                    # A blocking DXcam call only returns None on shutdown; avoid a
+                    # hot spin in case a backend keeps doing it.
+                    time.sleep(0.0005)
+                    continue
+                if self.kill_switch():
+                    self.log.info("Kill switch pressed (ESC) - stopping.")
+                    break
 
-            now = time.perf_counter()
-            if self.log_every_s > 0.0 and now - last_log >= self.log_every_s:
-                self.log.info("%s", self.stats.summary_line())
-                last_log = now
+                try:
+                    outcome = self.step(captured, capture_ms=capture_ms)
+                except ActuationError as exc:
+                    raise BotError(f"Cursor actuation failed: {exc}") from exc
+                if outcome is None:
+                    continue
+                processed += 1
+
+                now = time.perf_counter()
+                if self.log_every_s > 0.0 and now - last_log >= self.log_every_s:
+                    self.log.info("%s", self.stats.summary_line())
+                    last_log = now
+        finally:
+            self._pacer_running = False
+            if pacer is not None:
+                pacer.stop()
 
         self.stats.ended_perf = time.perf_counter()
         if self.recorder is not None and self.replay_path is not None and len(self.recorder) > 0:

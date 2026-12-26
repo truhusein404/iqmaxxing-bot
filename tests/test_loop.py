@@ -615,3 +615,80 @@ def test_large_external_cursor_jump_resets_stale_target_and_velocity() -> None:
     assert np.linalg.norm(loop._cursor_float_local - np.array([210.0, 270.0])) < 30.0
     # Previous stale target at x=450 was cleared before planning.
     assert loop._prev_target is not None and loop._prev_target[0] < 400.0
+
+
+def test_async_sendinput_lag_does_not_reset_velocity_or_target() -> None:
+    cal = make_calibration()
+
+    class LaggyActuator(FakeActuator):
+        def position(self) -> tuple[int, int]:
+            # OS cursor still lags behind commanded pixel by 25 px.
+            return (self.pos[0] - 25, self.pos[1])
+
+    act = LaggyActuator((LEFT + 330, TOP + 270))
+    loop = BotLoop(None, act, make_cfg(humanize=True), cal, kill_switch=lambda: False)
+    loop.step(CapturedFrame(frame=arena_frame(player=(330.0, 270.0)), timestamp=1.0))
+    loop._last_commanded_screen = (LEFT + 330, TOP + 270)
+    loop._last_sent_screen = (LEFT + 355, TOP + 270)
+    loop.humanizer._velocity[:] = [200.0, 0.0]
+    # Laggy cursor reads (330, 270), matching _last_commanded_screen even though
+    # _last_sent_screen was 25 px ahead -> must NOT zero velocity.
+    loop.step(CapturedFrame(frame=arena_frame(player=(330.0, 270.0)), timestamp=1.01))
+    assert abs(loop.humanizer._velocity[0]) > 50.0
+
+
+def test_custom_sensitivity_closed_loop_relative_mode_and_gain_calibration() -> None:
+    cal = make_calibration()
+
+    class PointerLockActuator:
+        def __init__(self, dot_local: tuple[float, float], true_gain: float) -> None:
+            self.dot = np.array(dot_local, dtype=np.float64)
+            self.true_gain = float(true_gain)
+            self.rel_calls = 0
+
+        def position(self) -> tuple[int, int]:
+            # Browser pointer lock freezes OS cursor at screen center.
+            return (LEFT + 330, TOP + 270)
+
+        def move_to_screen(self, x: float, y: float) -> tuple[int, int]:
+            raise AssertionError("custom sensitivity mode should use move_relative")
+
+        def move_relative(self, dx: float, dy: float) -> tuple[int, int]:
+            self.rel_calls += 1
+            self.dot[0] = float(np.clip(self.dot[0] + dx * self.true_gain, 0.0, WIDTH - 1))
+            self.dot[1] = float(np.clip(self.dot[1] + dy * self.true_gain, 0.0, HEIGHT - 1))
+            return (LEFT + 330, TOP + 270)
+
+    cfg = make_cfg(humanize=False)
+    cfg.actuation.in_game_sensitivity = 0.5
+    # Start off-center; true gain is 0.65 (slightly off from configured 0.5).
+    act = PointerLockActuator((170.0, 270.0), true_gain=0.65)
+    loop = BotLoop(None, act, cfg, cal, kill_switch=lambda: False)
+    assert loop._custom_sensitivity is True
+    for i in range(80):
+        frame = arena_frame(player=(float(act.dot[0]), float(act.dot[1])))
+        loop.step(CapturedFrame(frame=frame, timestamp=1.0 + i / 60.0))
+    assert act.rel_calls > 10
+    # Simulated dot moved cleanly to arena center (330, 270) despite frozen OS cursor.
+    assert act.dot[0] == pytest.approx(330.0, abs=4.0)
+    # Online gain estimator adapted upward toward the true gain 0.65.
+    assert loop._effective_gain > 0.52
+
+
+def test_unresponsive_cursor_logs_sensitivity_warning(caplog) -> None:
+    cal = make_calibration()
+
+    class FrozenActuator(FakeActuator):
+        def move_to_screen(self, x: float, y: float) -> tuple[int, int]:
+            # Pointer lock / blocked input: OS cursor never leaves its spot.
+            return self.pos
+
+    act = FrozenActuator((LEFT + 200, TOP + 270))
+    log = logging.getLogger("iqbot.tests.frozen")
+    loop = BotLoop(None, act, make_cfg(humanize=False), cal, kill_switch=lambda: False, logger_=log)
+    with caplog.at_level(logging.WARNING, logger="iqbot.tests.frozen"):
+        for i in range(32):
+            loop.step(
+                CapturedFrame(frame=arena_frame(player=(200.0, 270.0)), timestamp=1.0 + i / 60.0)
+            )
+    assert any("sensitivity" in rec.message.lower() for rec in caplog.records)

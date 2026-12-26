@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
+import threading
+import time
+from collections.abc import Callable
 from ctypes import wintypes
 from typing import Protocol
 
@@ -194,6 +198,82 @@ class Win32Actuator:
             return self._last_position
         return self._send(dx, dy, MOUSEEVENTF_MOVE)
 
+    def move_relative(self, dx: float, dy: float) -> tuple[int, int]:
+        """Inject a relative mouse delta (used for custom in-game sensitivity)."""
+
+        ix = round(float(dx))
+        iy = round(float(dy))
+        if ix == 0 and iy == 0:
+            return self._last_position
+        return self._send(ix, iy, MOUSEEVENTF_MOVE)
+
+
+class CursorPacer:
+    """High-frequency background cursor pacer (e.g., 240 Hz).
+
+    Runs ``tick_fn(dt)`` smoothly between lower-FPS screen captures so cursor
+    motion stays fluid even on 60 FPS capture streams.  Safe on all platforms.
+    """
+
+    def __init__(
+        self,
+        hz: int,
+        tick_fn: Callable[[float], None],
+        *,
+        kill_switch: Callable[[], bool] | None = None,
+    ) -> None:
+        self.hz = max(1, int(hz))
+        self._interval = 1.0 / float(self.hz)
+        self._tick_fn = tick_fn
+        self._kill_switch = kill_switch
+        self._stop = threading.Event()
+        self._active = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._active.set()
+        self._thread = threading.Thread(target=self._run, name="iqbot-cursor-pacer", daemon=True)
+        self._thread.start()
+
+    def set_active(self, active: bool) -> None:
+        if active:
+            self._active.set()
+        else:
+            self._active.clear()
+
+    def stop(self, timeout_s: float = 0.5) -> None:
+        self._stop.set()
+        self._active.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout_s)
+        self._thread = None
+
+    def _run(self) -> None:
+        last = time.perf_counter()
+        next_tick = last + self._interval
+        while not self._stop.is_set():
+            if self._kill_switch is not None and self._kill_switch():
+                break
+            now = time.perf_counter()
+            if self._active.is_set():
+                dt = min(max(now - last, 1e-4), 0.05)
+                last = now
+                # Keep the pacer alive unless explicitly stopped.
+                with contextlib.suppress(Exception):
+                    self._tick_fn(dt)
+            else:
+                last = now
+            wait = next_tick - time.perf_counter()
+            if wait > 0.001:
+                self._stop.wait(wait - 0.0005)
+            elif wait < -self._interval:
+                next_tick = time.perf_counter()
+            next_tick += self._interval
+
 
 class Humanizer:
     """Small, safety-margin-sized imperfections that avoid robotic motion.
@@ -211,7 +291,9 @@ class Humanizer:
         self._arc_rng = np.random.default_rng(None if seed is None else seed + 1_000_003)
         self._offset = np.zeros((2,), dtype=np.float64)
         self._velocity = np.zeros((2,), dtype=np.float64)
+        self._filtered_target: np.ndarray | None = None
         self._arc_bias = 0.0
+        self._arc_target = 0.0
         self._speed_mult = 1.0
         self._response_mult = 1.0
         self._time_to_refresh = 0.0
@@ -219,15 +301,18 @@ class Humanizer:
     def reset(self) -> None:
         self._offset[:] = 0.0
         self._velocity[:] = 0.0
+        self._filtered_target = None
         self._arc_bias = 0.0
+        self._arc_target = 0.0
         self._speed_mult = 1.0
         self._response_mult = 1.0
         self._time_to_refresh = 0.0
 
     def reset_velocity(self) -> None:
-        """Clear momentum after an external cursor jump."""
+        """Clear momentum and target filter after an external cursor jump."""
 
         self._velocity[:] = 0.0
+        self._filtered_target = None
 
     def _refresh_motion(self) -> None:
         cfg = self.cfg
@@ -235,7 +320,7 @@ class Humanizer:
         self._response_mult = 1.0 + float(
             self.rng.uniform(-cfg.response_variation, cfg.response_variation)
         )
-        self._arc_bias = float(self._arc_rng.uniform(-1.0, 1.0))
+        self._arc_target = float(self._arc_rng.uniform(-1.0, 1.0))
         self._time_to_refresh = cfg.update_s
 
     def modulate(
@@ -313,16 +398,37 @@ class Humanizer:
         if dt <= 0.0 or max_speed_px_s <= 0.0:
             return cur.copy()
 
-        delta = tgt - cur
+        u = float(min(max(urgency, 0.0), 1.0))
+        clamped_dt = min(dt, 0.1)
+
+        # Smoothly ease arc curvature bias when a refresh updated _arc_target.
+        if self._arc_target != 0.0:
+            arc_alpha = -math.expm1(-clamped_dt / 0.15)
+            self._arc_bias += (self._arc_target - self._arc_bias) * arc_alpha
+
+        # Urgency-adaptive low-pass target filter removes frame-to-frame target
+        # stair-stepping while keeping urgent dodge flicks snappy.
+        if self.cfg.target_smooth_s > 0.0:
+            if self._filtered_target is None:
+                self._filtered_target = tgt.copy()
+            else:
+                tau_t = max(1e-4, self.cfg.target_smooth_s * (1.0 - 0.75 * u))
+                alpha_t = -math.expm1(-clamped_dt / tau_t)
+                self._filtered_target = (
+                    self._filtered_target + (tgt - self._filtered_target) * alpha_t
+                )
+            eff_tgt = self._filtered_target
+        else:
+            eff_tgt = tgt
+
+        delta = eff_tgt - cur
         dist = float(math.hypot(float(delta[0]), float(delta[1])))
         if dist <= 1e-9:
-            u = float(min(max(urgency, 0.0), 1.0))
-            tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.6 * u))
-            decay = math.exp(-min(dt, 0.1) / tau)
+            tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.68 * u))
+            decay = math.exp(-clamped_dt / tau)
             self._velocity *= decay
             return cur.copy()
 
-        u = float(min(max(urgency, 0.0), 1.0))
         if response_s > 0.0:
             v_mag = min(dist / max(float(response_s), 1e-4), float(max_speed_px_s))
         else:
@@ -346,8 +452,8 @@ class Humanizer:
                 dir_u = curved / c_norm
 
         desired_vel = dir_u * v_mag
-        tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.6 * u))
-        blend = -math.expm1(-min(dt, 0.1) / tau)
+        tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.68 * u))
+        blend = -math.expm1(-clamped_dt / tau)
         self._velocity = self._velocity + (desired_vel - self._velocity) * blend
 
         vel_norm = float(math.hypot(float(self._velocity[0]), float(self._velocity[1])))
@@ -356,7 +462,9 @@ class Humanizer:
 
         step = self._velocity * dt
         step_norm = float(math.hypot(float(step[0]), float(step[1])))
-        if dist < 3.0 and step_norm >= dist and float(np.dot(step, delta)) > 0.0:
+        raw_delta = tgt - cur
+        raw_dist = float(math.hypot(float(raw_delta[0]), float(raw_delta[1])))
+        if raw_dist < 3.0 and step_norm >= raw_dist and float(np.dot(step, raw_delta)) > 0.0:
             self._velocity *= 0.3
             return tgt.copy()
         return cur + step

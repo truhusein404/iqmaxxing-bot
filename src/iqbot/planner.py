@@ -626,14 +626,16 @@ class Planner:
             extras_list.append(prev_c)
 
         tight_threshold = cfg.refine_tight_clearance_px * scale
-        if (
-            bool(base_plan.hard_collision[base_chosen])
-            or float(base_plan.min_clearance[base_chosen]) < tight_threshold
-        ):
+        base_is_colliding = bool(base_plan.hard_collision[base_chosen])
+        if base_is_colliding or float(base_plan.min_clearance[base_chosen]) < tight_threshold:
             angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
             unit = np.column_stack((np.cos(angles), np.sin(angles)))
             ring = np.clip(base_plan.target[None, :] + (12.0 * scale) * unit, lo, hi)
             extras_list.extend(ring)
+            if base_is_colliding:
+                # Dense wave emergency escape ring beyond the standard 120 px ring.
+                outer_ring = np.clip(p[None, :] + (180.0 * scale) * unit, lo, hi)
+                extras_list.extend(outer_ring)
 
         if float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale:
             extras_list.append(center)

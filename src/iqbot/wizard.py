@@ -66,6 +66,27 @@ def _prompt_yes_no(
         print_fn("Please answer y or n.")
 
 
+def _prompt_float(
+    message: str,
+    *,
+    default: float,
+    min_val: float,
+    max_val: float,
+    input_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+) -> float:
+    while True:
+        raw = _prompt(message, input_fn, default=f"{default:g}")
+        try:
+            value = float(raw)
+        except ValueError:
+            print_fn(f"Please enter a number between > {min_val:g} and {max_val:g}.")
+            continue
+        if min_val < value <= max_val:
+            return value
+        print_fn(f"Please enter a number greater than {min_val:g} and at most {max_val:g}.")
+
+
 def run_quickstart_wizard(
     cfg: BotConfig,
     *,
@@ -81,7 +102,10 @@ def run_quickstart_wizard(
 
     try:
         print_fn(f"iqbot v{__version__} - Quickstart")
-        print_fn("Make sure playiqmaxxing.com is open in windowed mode (sensitivity >= 1.0).")
+        print_fn(
+            "Make sure playiqmaxxing.com is open in windowed mode "
+            "(works with any sensitivity; 1.0 uses direct 1:1 cursor mapping)."
+        )
         print_fn("")
 
         default_mode_idx = {"right_half": 1, "full": 2, "left_half": 3}.get(cfg.playfield.mode, 1)
@@ -110,6 +134,24 @@ def run_quickstart_wizard(
                 print_fn,
             )
             cfg.prediction.bounce_mode = "bounce" if bounce_idx == 2 else "despawn"
+
+        print_fn("")
+        sens_default = float(cfg.actuation.in_game_sensitivity)
+        sens = _prompt_float(
+            f"In-game mouse sensitivity (default {sens_default:g}; "
+            f"enter e.g. 0.5 or 1.5 if changed) [{sens_default:g}]: ",
+            default=sens_default,
+            min_val=0.0,
+            max_val=20.0,
+            input_fn=input_fn,
+            print_fn=print_fn,
+        )
+        cfg.actuation.in_game_sensitivity = sens
+        if abs(sens - 1.0) > 1e-6:
+            print_fn(
+                f"Custom sensitivity ({sens:g}) selected -> using relative closed-loop "
+                "cursor tracking (supports pointer lock)."
+            )
 
         print_fn("")
         monitors = enumerate_monitors()
