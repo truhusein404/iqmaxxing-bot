@@ -425,7 +425,7 @@ class Humanizer:
             if self._filtered_target is None:
                 self._filtered_target = tgt.copy()
             else:
-                tau_t = max(1e-4, self.cfg.target_smooth_s * (1.0 - 0.78 * u))
+                tau_t = max(1e-4, self.cfg.target_smooth_s * (1.0 - 0.75 * u))
                 alpha_t = -math.expm1(-clamped_dt / tau_t)
                 self._filtered_target = (
                     self._filtered_target + (tgt - self._filtered_target) * alpha_t
@@ -434,58 +434,47 @@ class Humanizer:
         else:
             eff_tgt = tgt
 
-        # Subtle curved wrist arc offset on calm sweeps, smoothly vanishing
-        # near arrival and under high urgency.
-        raw_delta = eff_tgt - cur
-        raw_dist = float(math.hypot(float(raw_delta[0]), float(raw_delta[1])))
-        if raw_dist > 18.0 and self.cfg.arc_strength > 0.0 and u < 0.85:
-            dir_u = raw_delta / raw_dist
-            perp = np.array([-dir_u[1], dir_u[0]], dtype=np.float64)
-            arc_amp = (
-                self._arc_bias * self.cfg.arc_strength * (1.0 - u) * min(raw_dist, 180.0) * 0.45
-            )
-            eff_tgt = eff_tgt + perp * arc_amp
+        delta = eff_tgt - cur
+        dist = float(math.hypot(float(delta[0]), float(delta[1])))
+        tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.65 * u))
+        if dist <= 1e-9:
+            self._velocity *= math.exp(-clamped_dt / tau)
+            return cur.copy()
 
-        eff_max_speed = float(max_speed_px_s)
-        if u < 0.25 and self.cfg.idle_settle_px > 0.0 and raw_dist < self.cfg.idle_settle_px:
+        if response_s > 0.0:
+            v_mag = min(dist / max(float(response_s), 1e-4), float(max_speed_px_s))
+        else:
+            v_mag = min(dist / max(clamped_dt, 1e-4), float(max_speed_px_s))
+
+        if u < 0.25 and self.cfg.idle_settle_px > 0.0 and dist < self.cfg.idle_settle_px:
             calm_blend = 1.0 - (u / 0.25)
-            settle = 0.4 + 0.6 * (raw_dist / self.cfg.idle_settle_px)
-            eff_max_speed *= 1.0 - calm_blend * (1.0 - settle)
+            settle = 0.35 + 0.65 * (dist / self.cfg.idle_settle_px)
+            v_mag *= 1.0 - calm_blend * (1.0 - settle)
 
-        # Critically-damped 2nd-order SmoothDamp with C1 acceleration cap
-        # and trapezoidal integration (zero overshoot, no teleport leaps).
-        smooth_t = max(
-            0.014,
-            (0.55 * max(float(response_s), 0.0) + self.cfg.inertia_s) * (1.0 - 0.58 * u),
-        )
-        omega = 2.0 / smooth_t
-        x = omega * clamped_dt
-        exp_f = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x)
+        dir_u = delta / dist
+        if dist > 18.0 and self.cfg.arc_strength > 0.0 and u < 0.85:
+            arc = (
+                self._arc_bias * self.cfg.arc_strength * (1.0 - u) * min(1.0, (dist - 18.0) / 80.0)
+            )
+            perp = np.array([-dir_u[1], dir_u[0]], dtype=np.float64)
+            dir_u = dir_u + perp * arc
+            dir_norm = float(math.hypot(float(dir_u[0]), float(dir_u[1])))
+            if dir_norm > 1e-12:
+                dir_u = dir_u / dir_norm
 
-        change = cur - eff_tgt
-        temp = (self._velocity + omega * change) * clamped_dt
-        new_vel = (self._velocity - omega * temp) * exp_f
-
-        # Acceleration cap prevents instant velocity reversals (teleport feel).
-        dv = new_vel - self._velocity
-        dv_norm = float(math.hypot(float(dv[0]), float(dv[1])))
-        max_dv = eff_max_speed * (10.0 + 16.0 * u) * clamped_dt
-        if dv_norm > max_dv and dv_norm > 1e-12:
-            new_vel = self._velocity + dv * (max_dv / dv_norm)
-
+        # Servo-matched 1st-order velocity blend with trapezoidal integration.
+        blend = -math.expm1(-clamped_dt / tau)
+        new_vel = self._velocity + (dir_u * v_mag - self._velocity) * blend
         vel_norm = float(math.hypot(float(new_vel[0]), float(new_vel[1])))
-        if vel_norm > eff_max_speed and vel_norm > 1e-12:
-            new_vel = new_vel * (eff_max_speed / vel_norm)
+        if vel_norm > max_speed_px_s and vel_norm > 1e-12:
+            new_vel = new_vel * (float(max_speed_px_s) / vel_norm)
 
-        new_pos = cur + 0.5 * (self._velocity + new_vel) * clamped_dt
-        # Zero-overshoot guard.
-        orig_to_cur = eff_tgt - cur
-        new_to_tgt = new_pos - eff_tgt
-        if float(np.dot(orig_to_cur, new_to_tgt)) > 0.0:
-            if raw_dist < 1.5 and u > 0.5:
-                self._velocity = self._velocity * 0.2
-                return tgt.copy()
-            new_pos = eff_tgt.copy()
-            new_vel = (new_pos - cur) / max(clamped_dt, 1e-4)
+        step = 0.5 * (self._velocity + new_vel) * clamped_dt
+        step_norm = float(math.hypot(float(step[0]), float(step[1])))
+        raw_delta = tgt - cur
+        raw_dist = float(math.hypot(float(raw_delta[0]), float(raw_delta[1])))
+        if raw_dist < 3.0 and step_norm >= raw_dist and float(np.dot(step, raw_delta)) > 0.0:
+            self._velocity = new_vel * 0.3
+            return tgt.copy()
         self._velocity = new_vel
-        return new_pos
+        return cur + step

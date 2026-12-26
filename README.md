@@ -127,9 +127,9 @@ and validated at startup. Key settings:
 | `vision` | `detect_telegraphs`, `telegraph_*` | `false`, 110/30/30, 40, 0.55 | Opt-in faint hollow warning-ring detection (avoids spawn bursts) |
 | `tracking` | `gate_px_at_60fps`, `velocity_ema_alpha`, `bounce_snap_speed_px_s` | 65, 0.4, 220 | Association gate, time-normalized velocity smoothing, bounce snap |
 | `prediction` | `horizon_s`, `step_s`, `bounce_mode`, `latency_lead_s` | 0.85, 0.05, `"despawn"`, 0.0 | Look-ahead length, resolution, wall behavior, latency lead |
-| `planner` | `safety_margin_px`, `target_hysteresis`, `escape_weight` | 10, 0.06, 1.4 | Clearance buffer, hysteresis, trap-only 2-ply escape penalty |
+| `planner` | `safety_margin_px`, `target_hysteresis`, `escape_weight` | 10, 0.04, 0.7 | Clearance buffer, hysteresis, trap-only 2-ply escape penalty |
 | `actuation` | `max_speed_px_s`, `response_s`, `in_game_sensitivity`, `smooth_hz` | 650, 0.045, 1.0, 240 | Speed cap (scaled), servo response, sensitivity mode, 240 Hz pacer |
-| `humanize` | `enabled`, `jitter_px`, `inertia_s`, `arc_strength`, `target_smooth_s` | `true`, 1.25, 0.028, 0.05, 0.035 | OU jitter, SmoothDamp accel-capped glide, arcs, target smoothing |
+| `humanize` | `enabled`, `jitter_px`, `inertia_s`, `arc_strength`, `target_smooth_s` | `true`, 1.25, 0.018, 0.04, 0.018 | OU jitter, servo-matched velocity blend, arcs, target smoothing |
 | `capture` | `backend`, `target_fps` | `"auto"`, 240 | DXcam → BetterCam → mss fallback and capture rate |
 
 Radii scale automatically from the calibrated arena width (reference 660×540).

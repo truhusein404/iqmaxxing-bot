@@ -487,7 +487,7 @@ class BotLoop:
         t = time.perf_counter()
         auto_lead_s = (
             min(
-                0.020,
+                0.010,
                 (float(capture_ms) + timings["vision_ms"] + timings["tracking_ms"]) / 1000.0,
             )
             + self.config.prediction.latency_lead_s

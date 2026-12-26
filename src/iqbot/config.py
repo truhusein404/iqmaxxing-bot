@@ -116,8 +116,8 @@ class PlanningSettings:
     corner_penalty_multiplier: float = 2.0
     center_weight: float = 0.6
     continuity_weight: float = 0.25
-    target_hysteresis: float = 0.06
-    escape_weight: float = 1.4
+    target_hysteresis: float = 0.04
+    escape_weight: float = 0.7
     escape_probe_radius_px: float = 38.0
     refine_tight_clearance_px: float = 28.0
 
@@ -146,13 +146,13 @@ class HumanizeSettings:
     speed_variation: float = 0.06
     response_variation: float = 0.10
     update_s: float = 0.25
-    inertia_s: float = 0.028
-    arc_strength: float = 0.05
-    calm_speed_scale: float = 0.85
-    panic_speed_scale: float = 1.60
-    panic_response_scale: float = 0.58
+    inertia_s: float = 0.018
+    arc_strength: float = 0.04
+    calm_speed_scale: float = 0.90
+    panic_speed_scale: float = 1.45
+    panic_response_scale: float = 0.62
     idle_settle_px: float = 3.0
-    target_smooth_s: float = 0.035
+    target_smooth_s: float = 0.018
 
 
 @dataclass

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.1 - 2026-12-26
+
+### Changed
+- **Crisper, servo-matched human motion (`Humanizer.step_cursor`)**: Restored the 1st-order velocity-blended controller with trapezoidal integration so planned paths and cursor motion agree tightly while keeping the 1 ms Windows timer for true 240 Hz pacing.
+- **Smaller, more natural dodges (`Planner.refine_plan`)**:
+  - Added an 8-point `15 * scale` compact micro-dodge ring around the player during active threats.
+  - Shortened perpendicular sidesteps from `(35, 75, 130) * scale` to `(25, 55, 95) * scale`.
+  - Removed the mismatched `1.45x` emergency speed re-scoring so planner and actuator share the same speed limit.
+  - Tightened the 2-ply trap trigger from `85 * scale` to `60 * scale` and lowered `escape_weight` to `0.7` (keeping the `5/8` corner-pocket threshold).
+  - Replaced the mild distance bias with a stronger excess-distance penalty beyond `25 * scale` (`-0.22 * min(excess / (120 * scale), 1.5)`).
+- **Tighter auto latency lead**: Capped auto pipeline latency lead at `10 ms` (was `20 ms`) to reduce over-prediction.
+- Retuned defaults: `target_hysteresis=0.04`, `escape_weight=0.7`, `inertia_s=0.018`, `arc_strength=0.04`, `calm_speed_scale=0.90`, `panic_speed_scale=1.45`, `panic_response_scale=0.62`, `target_smooth_s=0.018`.
+
 ## 0.6.0 - 2026-12-26
 
 ### Added

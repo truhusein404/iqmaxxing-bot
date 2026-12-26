@@ -82,8 +82,8 @@ wall_penalty_weight = 8.0
 corner_penalty_multiplier = 2.0
 center_weight = 0.6
 continuity_weight = 0.25
-target_hysteresis = 0.06        # stick with safe previous target to stop twitching
-escape_weight = 1.4             # 2-ply penalty for boxed-in/trapped candidates
+target_hysteresis = 0.04        # stick with safe previous target to stop twitching
+escape_weight = 0.7             # 2-ply penalty for boxed-in/trapped candidates
 escape_probe_radius_px = 38.0   # escape probe radius around future midpoint
 refine_tight_clearance_px = 28.0 # run precision polish ring below this clearance
 # NOTE: the planner simulates the player with the [actuation] servo limits
@@ -105,13 +105,13 @@ jitter_correlation_s = 0.18
 speed_variation = 0.06          # +/- 6% speed cap
 response_variation = 0.10       # +/- 10% response time
 update_s = 0.25
-inertia_s = 0.028               # neuromuscular velocity smoothing (0 disables)
-arc_strength = 0.05             # subtle curved wrist arc on calm sweeps
-calm_speed_scale = 0.85         # relaxed pacing when safe
-panic_speed_scale = 1.60        # emergency reflex flick headroom
-panic_response_scale = 0.58     # tighter response time under danger
+inertia_s = 0.018               # neuromuscular velocity smoothing (0 disables)
+arc_strength = 0.04             # subtle curved wrist arc on calm sweeps
+calm_speed_scale = 0.90         # relaxed pacing when safe
+panic_speed_scale = 1.45        # emergency reflex flick headroom
+panic_response_scale = 0.62     # tighter response time under danger
 idle_settle_px = 3.0            # soft settling near target when calm
-target_smooth_s = 0.035         # urgency-adaptive target low-pass smoothing
+target_smooth_s = 0.018         # urgency-adaptive target low-pass smoothing
 
 [capture]
 backend = "auto"                # "auto" -> DXcam, BetterCam, mss
