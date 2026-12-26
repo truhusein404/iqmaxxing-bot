@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0 - 2026-12-26
+
+### Added
+- **True 1 ms Windows timer for 240 Hz pacing (`begin_high_res_timer`/`end_high_res_timer`)**: Unlocks accurate ~4.17 ms `CursorPacer` ticks on Windows instead of the default 15.6 ms (64 Hz) sleep granularity.
+- **Anti-sabotage mouse-disturbance rejection**: During active waves, dragging or shaking the mouse no longer resets velocity or target — the bot holds its safe line, spikes urgency for reflex recovery, and re-asserts its cursor at 240 Hz (while still yielding cleanly on calm/menu screens).
+- **Auto pipeline latency lead**: Automatically compensates capture + vision + tracking latency (capped at 20 ms) in `BallPredictor.predict(...)`.
+- **Stronger dense-wave planning**: Added explicit perpendicular sidestep candidates against the deadliest approaching ball, a `26 * scale` medium polish ring, a `1.45x` emergency reflex boost when all nominal candidates collide, and a wider `85 * scale` 2-ply trap check.
+- **Zoom-scaled red-speck rejection**: Scales `min_blob_area` by `(ball_radius / 12)^2` on enlarged screens so tiny UI particles are ignored.
+
+### Changed
+- **C¹ liquid-smooth motion (`Humanizer.step_cursor`)**: Replaced abrupt velocity blending with a critically-damped 2nd-order **SmoothDamp** controller featuring an acceleration cap, trapezoidal integration, gentle curved wrist-arc offsets, and zero-overshoot settling — eliminating teleport-like direction reversals.
+- **Minimal-movement smoothness bias**: Added a gentle distance-effort preference in `Planner.refine_plan` (active threats only) so calm dodges make compact glides instead of unnecessary long leaps.
+- Retuned defaults: `target_hysteresis=0.06`, `escape_weight=1.4`, `inertia_s=0.028`, `calm_speed_scale=0.85`, `panic_speed_scale=1.60`, `panic_response_scale=0.58`, `target_smooth_s=0.035`.
+
 ## 0.5.0 - 2026-12-26
 
 ### Added

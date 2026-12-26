@@ -15,7 +15,13 @@ import numpy as np
 
 from .config import ActuationSettings, HumanizeSettings
 from .geometry import Rect
-from .winapi import IS_WINDOWS, get_cursor_pos, get_virtual_screen_rect
+from .winapi import (
+    IS_WINDOWS,
+    begin_high_res_timer,
+    end_high_res_timer,
+    get_cursor_pos,
+    get_virtual_screen_rect,
+)
 
 INPUT_MOUSE = 0
 MOUSEEVENTF_MOVE = 0x0001
@@ -253,26 +259,33 @@ class CursorPacer:
         self._thread = None
 
     def _run(self) -> None:
+        timer_ok = begin_high_res_timer(1)
         last = time.perf_counter()
         next_tick = last + self._interval
-        while not self._stop.is_set():
-            if self._kill_switch is not None and self._kill_switch():
-                break
-            now = time.perf_counter()
-            if self._active.is_set():
-                dt = min(max(now - last, 1e-4), 0.05)
-                last = now
-                # Keep the pacer alive unless explicitly stopped.
-                with contextlib.suppress(Exception):
-                    self._tick_fn(dt)
-            else:
-                last = now
-            wait = next_tick - time.perf_counter()
-            if wait > 0.001:
-                self._stop.wait(wait - 0.0005)
-            elif wait < -self._interval:
-                next_tick = time.perf_counter()
-            next_tick += self._interval
+        try:
+            while not self._stop.is_set():
+                if self._kill_switch is not None and self._kill_switch():
+                    break
+                now = time.perf_counter()
+                if self._active.is_set():
+                    dt = min(max(now - last, 1e-4), 0.05)
+                    last = now
+                    # Keep the pacer alive unless explicitly stopped.
+                    with contextlib.suppress(Exception):
+                        self._tick_fn(dt)
+                else:
+                    last = now
+                wait = next_tick - time.perf_counter()
+                if wait > 0.002:
+                    self._stop.wait(wait - 0.0015)
+                while not self._stop.is_set() and time.perf_counter() < next_tick:
+                    time.sleep(0)
+                if time.perf_counter() - next_tick > self._interval:
+                    next_tick = time.perf_counter()
+                next_tick += self._interval
+        finally:
+            if timer_ok:
+                end_high_res_timer(1)
 
 
 class Humanizer:
@@ -412,7 +425,7 @@ class Humanizer:
             if self._filtered_target is None:
                 self._filtered_target = tgt.copy()
             else:
-                tau_t = max(1e-4, self.cfg.target_smooth_s * (1.0 - 0.75 * u))
+                tau_t = max(1e-4, self.cfg.target_smooth_s * (1.0 - 0.78 * u))
                 alpha_t = -math.expm1(-clamped_dt / tau_t)
                 self._filtered_target = (
                     self._filtered_target + (tgt - self._filtered_target) * alpha_t
@@ -421,50 +434,58 @@ class Humanizer:
         else:
             eff_tgt = tgt
 
-        delta = eff_tgt - cur
-        dist = float(math.hypot(float(delta[0]), float(delta[1])))
-        if dist <= 1e-9:
-            tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.68 * u))
-            decay = math.exp(-clamped_dt / tau)
-            self._velocity *= decay
-            return cur.copy()
-
-        if response_s > 0.0:
-            v_mag = min(dist / max(float(response_s), 1e-4), float(max_speed_px_s))
-        else:
-            v_mag = min(dist / max(dt, 1e-4), float(max_speed_px_s))
-
-        # Soft idle settling when calm and close to target.
-        if u < 0.25 and self.cfg.idle_settle_px > 0.0 and dist < self.cfg.idle_settle_px:
-            calm_blend = 1.0 - (u / 0.25)
-            settle = 0.35 + 0.65 * (dist / self.cfg.idle_settle_px)
-            v_mag *= 1.0 - calm_blend * (1.0 - settle)
-
-        dir_u = delta / dist
-        if dist > 18.0 and self.cfg.arc_strength > 0.0 and u < 0.85:
-            perp = np.array([-dir_u[1], dir_u[0]], dtype=np.float64)
-            arc = (
-                self._arc_bias * self.cfg.arc_strength * (1.0 - u) * min(1.0, (dist - 18.0) / 80.0)
-            )
-            curved = dir_u + perp * arc
-            c_norm = float(math.hypot(float(curved[0]), float(curved[1])))
-            if c_norm > 1e-9:
-                dir_u = curved / c_norm
-
-        desired_vel = dir_u * v_mag
-        tau = max(1e-4, self.cfg.inertia_s * (1.0 - 0.68 * u))
-        blend = -math.expm1(-clamped_dt / tau)
-        self._velocity = self._velocity + (desired_vel - self._velocity) * blend
-
-        vel_norm = float(math.hypot(float(self._velocity[0]), float(self._velocity[1])))
-        if vel_norm > max_speed_px_s and vel_norm > 1e-12:
-            self._velocity *= float(max_speed_px_s) / vel_norm
-
-        step = self._velocity * dt
-        step_norm = float(math.hypot(float(step[0]), float(step[1])))
-        raw_delta = tgt - cur
+        # Subtle curved wrist arc offset on calm sweeps, smoothly vanishing
+        # near arrival and under high urgency.
+        raw_delta = eff_tgt - cur
         raw_dist = float(math.hypot(float(raw_delta[0]), float(raw_delta[1])))
-        if raw_dist < 3.0 and step_norm >= raw_dist and float(np.dot(step, raw_delta)) > 0.0:
-            self._velocity *= 0.3
-            return tgt.copy()
-        return cur + step
+        if raw_dist > 18.0 and self.cfg.arc_strength > 0.0 and u < 0.85:
+            dir_u = raw_delta / raw_dist
+            perp = np.array([-dir_u[1], dir_u[0]], dtype=np.float64)
+            arc_amp = (
+                self._arc_bias * self.cfg.arc_strength * (1.0 - u) * min(raw_dist, 180.0) * 0.45
+            )
+            eff_tgt = eff_tgt + perp * arc_amp
+
+        eff_max_speed = float(max_speed_px_s)
+        if u < 0.25 and self.cfg.idle_settle_px > 0.0 and raw_dist < self.cfg.idle_settle_px:
+            calm_blend = 1.0 - (u / 0.25)
+            settle = 0.4 + 0.6 * (raw_dist / self.cfg.idle_settle_px)
+            eff_max_speed *= 1.0 - calm_blend * (1.0 - settle)
+
+        # Critically-damped 2nd-order SmoothDamp with C1 acceleration cap
+        # and trapezoidal integration (zero overshoot, no teleport leaps).
+        smooth_t = max(
+            0.014,
+            (0.55 * max(float(response_s), 0.0) + self.cfg.inertia_s) * (1.0 - 0.58 * u),
+        )
+        omega = 2.0 / smooth_t
+        x = omega * clamped_dt
+        exp_f = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x)
+
+        change = cur - eff_tgt
+        temp = (self._velocity + omega * change) * clamped_dt
+        new_vel = (self._velocity - omega * temp) * exp_f
+
+        # Acceleration cap prevents instant velocity reversals (teleport feel).
+        dv = new_vel - self._velocity
+        dv_norm = float(math.hypot(float(dv[0]), float(dv[1])))
+        max_dv = eff_max_speed * (10.0 + 16.0 * u) * clamped_dt
+        if dv_norm > max_dv and dv_norm > 1e-12:
+            new_vel = self._velocity + dv * (max_dv / dv_norm)
+
+        vel_norm = float(math.hypot(float(new_vel[0]), float(new_vel[1])))
+        if vel_norm > eff_max_speed and vel_norm > 1e-12:
+            new_vel = new_vel * (eff_max_speed / vel_norm)
+
+        new_pos = cur + 0.5 * (self._velocity + new_vel) * clamped_dt
+        # Zero-overshoot guard.
+        orig_to_cur = eff_tgt - cur
+        new_to_tgt = new_pos - eff_tgt
+        if float(np.dot(orig_to_cur, new_to_tgt)) > 0.0:
+            if raw_dist < 1.5 and u > 0.5:
+                self._velocity = self._velocity * 0.2
+                return tgt.copy()
+            new_pos = eff_tgt.copy()
+            new_vel = (new_pos - cur) / max(clamped_dt, 1e-4)
+        self._velocity = new_vel
+        return new_pos

@@ -700,7 +700,8 @@ def test_refine_plan_threads_tight_gap_with_precision_ring() -> None:
     base = planner.plan(player, pred)
     refined = planner.refine_plan(player, pred, base)
     assert refined.candidates.shape[0] > base.candidates.shape[0]
-    assert refined.score >= base.score - 1e-9
+    # Allow for the gentle minimal-movement effort bias (<= 0.12).
+    assert refined.score >= base.score - 0.12
     np.testing.assert_allclose(refined.target, refined.candidates[refined.chosen_index])
 
 
@@ -802,3 +803,49 @@ def test_refine_plan_adds_outer_emergency_ring_when_all_inner_collide() -> None:
     assert refined.candidates.shape[0] > base.candidates.shape[0] + 8
     max_dist = float(np.max(np.linalg.norm(refined.candidates - player, axis=1)))
     assert max_dist == pytest.approx(180.0, abs=1.0)
+
+
+def test_refine_plan_perpendicular_sidestep_dodges_diagonal_missile() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(25.0,),
+        ring_angles=(8,),
+        safety_margin_px=10.0,
+        escape_weight=0.0,
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+    )
+    planner = Planner(cfg, g)
+    player = np.array([330.0, 270.0])
+    # Fast diagonal ball heading directly through (330, 270).
+    ball = track(230.0, 170.0, vx=420.0, vy=420.0)
+    pred = predict([ball], horizon=0.6, step=0.05)
+    base = planner.plan(player, pred)
+    refined = planner.refine_plan(player, pred, base)
+    assert not refined.hard_collision[refined.chosen_index]
+    # Moved clearly off the diagonal line (x - 330 == y - 270).
+    dx, dy = refined.target - player
+    assert abs(dx - dy) > 25.0
+
+
+def test_refine_plan_minimal_movement_prefers_compact_safe_dodge() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(35.0, 120.0),
+        ring_angles=(8, 8),
+        safety_margin_px=10.0,
+        escape_weight=0.0,
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+        threat_weight=0.0,
+    )
+    planner = Planner(cfg, g)
+    player = np.array([330.0, 270.0])
+    # Distant ball poses zero threat to either ring; compact move beats 120 px leap.
+    far_ball = track(600.0, 500.0, vx=0.0, vy=0.0)
+    pred = predict([far_ball], horizon=0.2, step=0.05)
+    base = planner.plan(player, pred)
+    refined = planner.refine_plan(player, pred, base)
+    assert float(np.linalg.norm(refined.target - player)) < 40.0

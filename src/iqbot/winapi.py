@@ -113,6 +113,31 @@ def enable_dpi_awareness() -> None:
         _user32.SetProcessDPIAware()
 
 
+def begin_high_res_timer(period_ms: int = 1) -> bool:
+    """Request higher-resolution OS sleep timers on Windows (1 ms default)."""
+
+    if not IS_WINDOWS:
+        return False
+    with contextlib.suppress(Exception):
+        winmm = ctypes.WinDLL("winmm")
+        winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+        winmm.timeBeginPeriod.restype = wintypes.UINT
+        return winmm.timeBeginPeriod(int(period_ms)) == 0
+    return False
+
+
+def end_high_res_timer(period_ms: int = 1) -> None:
+    """Release a timer resolution request made by :func:`begin_high_res_timer`."""
+
+    if not IS_WINDOWS:
+        return
+    with contextlib.suppress(Exception):
+        winmm = ctypes.WinDLL("winmm")
+        winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+        winmm.timeEndPeriod.restype = wintypes.UINT
+        winmm.timeEndPeriod(int(period_ms))
+
+
 def _mss_fallback_monitors() -> list[MonitorInfo]:
     try:
         import mss  # type: ignore

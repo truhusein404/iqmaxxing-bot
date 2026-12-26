@@ -692,3 +692,84 @@ def test_unresponsive_cursor_logs_sensitivity_warning(caplog) -> None:
                 CapturedFrame(frame=arena_frame(player=(200.0, 270.0)), timestamp=1.0 + i / 60.0)
             )
     assert any("sensitivity" in rec.message.lower() for rec in caplog.records)
+
+
+def test_anti_sabotage_holds_line_and_survives_external_yanks() -> None:
+    cal = make_calibration()
+    act = FakeActuator((LEFT + 330, TOP + 270))
+    cfg = make_cfg(humanize=True)
+    loop = BotLoop(None, act, cfg, cal, kill_switch=lambda: False, humanizer_seed=77)
+    dt = 1.0 / 120.0
+
+    # Two balls converging on center.
+    balls_spec = [
+        (330.0, 110.0, 0.0, 420.0),
+        (160.0, 270.0, 410.0, 0.0),
+    ]
+    physical_hits = 0
+    for i in range(90):
+        t = i * dt
+        # Repeatedly yank the real cursor 50 px toward center (into danger!)
+        # simulating a user trying to make the bot lose.
+        if i in (15, 25, 35, 45):
+            act.pos = (LEFT + 330, TOP + 270)
+        px = float(np.clip(act.pos[0] - LEFT, 0, WIDTH - 1))
+        py = float(np.clip(act.pos[1] - TOP, 0, HEIGHT - 1))
+        ball_xy = []
+        for bx0, by0, vx, vy in balls_spec:
+            bx = bx0 + vx * t
+            by = by0 + vy * t
+            if 0.0 <= bx <= WIDTH and 0.0 <= by <= HEIGHT:
+                ball_xy.append((bx, by))
+                if i >= 2 and i not in (15, 25, 35, 45) and np.hypot(px - bx, py - by) < 18.0:
+                    physical_hits += 1
+        frame = arena_frame(ball_xy, player=(px, py))
+        loop.step(CapturedFrame(frame=frame, timestamp=2.0 + t))
+        if i in (15, 25, 35, 45):
+            assert loop._urgency >= 0.95
+    assert physical_hits == 0
+
+
+def test_dense_hard_mode_wave_survives_with_smooth_motion() -> None:
+    cal = make_calibration()
+    act = FakeActuator((LEFT + 330, TOP + 270))
+    cfg = make_cfg(humanize=True)
+    loop = BotLoop(None, act, cfg, cal, kill_switch=lambda: False, humanizer_seed=2026)
+    dt = 1.0 / 120.0
+
+    balls_spec = [
+        (330.0, 60.0, 0.0, 520.0),
+        (80.0, 270.0, 540.0, 0.0),
+        (580.0, 250.0, -510.0, 40.0),
+        (300.0, 500.0, 30.0, -490.0),
+        (120.0, 90.0, 390.0, 330.0),
+        (540.0, 100.0, -370.0, 310.0),
+        (130.0, 460.0, 360.0, -320.0),
+        (530.0, 460.0, -350.0, -300.0),
+        (220.0, 50.0, 180.0, 470.0),
+        (440.0, 510.0, -170.0, -460.0),
+    ]
+    physical_hits = 0
+    step_sizes: list[float] = []
+    prev_pos = np.array([330.0, 270.0])
+    for i in range(150):
+        t = i * dt
+        px = float(np.clip(act.pos[0] - LEFT, 0, WIDTH - 1))
+        py = float(np.clip(act.pos[1] - TOP, 0, HEIGHT - 1))
+        ball_xy = []
+        for bx0, by0, vx, vy in balls_spec:
+            bx = bx0 + vx * t
+            by = by0 + vy * t
+            if 0.0 <= bx <= WIDTH and 0.0 <= by <= HEIGHT:
+                ball_xy.append((bx, by))
+                if i >= 2 and np.hypot(px - bx, py - by) < 18.0:
+                    physical_hits += 1
+        frame = arena_frame(ball_xy, player=(px, py))
+        loop.step(CapturedFrame(frame=frame, timestamp=3.0 + t))
+        cur_pos = np.array([act.pos[0] - LEFT, act.pos[1] - TOP], dtype=np.float64)
+        step_sizes.append(float(np.linalg.norm(cur_pos - prev_pos)))
+        prev_pos = cur_pos
+
+    assert physical_hits == 0
+    # Smooth capped step sizes (never teleporting across the screen).
+    assert max(step_sizes) < 20.0

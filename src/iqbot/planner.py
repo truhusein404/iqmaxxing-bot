@@ -469,8 +469,8 @@ class Planner:
         probe_hit = np.any(valid_r & (distances < esc_radii[None, :, None]), axis=(1, 2))
         probe_hit = probe_hit.reshape(k_count, 8)
         escape_ratio = np.mean(in_bounds & ~probe_hit, axis=1)  # (K,)
-        # Only penalize when fewer than half (4/8) of escape directions remain open.
-        trap_severity = np.clip((0.5 - escape_ratio) / 0.5, 0.0, 1.0)
+        # Only penalize when fewer than 5/8 escape directions remain open.
+        trap_severity = np.clip((0.625 - escape_ratio) / 0.625, 0.0, 1.0)
         return self.cfg.escape_weight * trap_severity
 
     def plan(
@@ -627,15 +627,39 @@ class Planner:
 
         tight_threshold = cfg.refine_tight_clearance_px * scale
         base_is_colliding = bool(base_plan.hard_collision[base_chosen])
-        if base_is_colliding or float(base_plan.min_clearance[base_chosen]) < tight_threshold:
+        base_clr = float(base_plan.min_clearance[base_chosen])
+        if base_is_colliding or base_clr < tight_threshold:
             angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
             unit = np.column_stack((np.cos(angles), np.sin(angles)))
             ring = np.clip(base_plan.target[None, :] + (12.0 * scale) * unit, lo, hi)
             extras_list.extend(ring)
             if base_is_colliding:
-                # Dense wave emergency escape ring beyond the standard 120 px ring.
+                # Medium polish + outer emergency escape rings for dense waves.
+                mid_ring = np.clip(base_plan.target[None, :] + (26.0 * scale) * unit, lo, hi)
                 outer_ring = np.clip(p[None, :] + (180.0 * scale) * unit, lo, hi)
+                extras_list.extend(mid_ring)
                 extras_list.extend(outer_ring)
+
+        # Explicit perpendicular sidesteps relative to the deadliest approaching ball.
+        if prediction.n_balls > 0 and (base_is_colliding or base_clr < 55.0 * scale):
+            pos_arr = np.asarray(prediction.positions, dtype=np.float64)
+            valid_arr = np.asarray(prediction.valid, dtype=bool)
+            d_mat = np.linalg.norm(pos_arr - p[None, None, :], axis=-1)
+            d_mat = np.where(valid_arr, d_mat, np.inf)
+            best_b = int(np.argmin(np.min(d_mat, axis=1)))
+            if prediction.confirmed[best_b] and prediction.times.size >= 2:
+                b_start = (
+                    prediction.starts[best_b]
+                    if prediction.starts is not None
+                    else pos_arr[best_b, 0]
+                )
+                vel_est = pos_arr[best_b, 0] - b_start
+                v_norm = float(np.hypot(float(vel_est[0]), float(vel_est[1])))
+                if v_norm > 1e-3:
+                    perp = np.array([-vel_est[1] / v_norm, vel_est[0] / v_norm], dtype=np.float64)
+                    for dist_s in (35.0 * scale, 75.0 * scale, 130.0 * scale):
+                        extras_list.append(np.clip(p + perp * dist_s, lo, hi))
+                        extras_list.append(np.clip(p - perp * dist_s, lo, hi))
 
         if float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale:
             extras_list.append(center)
@@ -678,6 +702,43 @@ class Planner:
             center_reward = np.concatenate([base_plan.center_reward, e_center], axis=0)
             continuity_bonus = np.concatenate([base_plan.continuity_bonus, e_cont], axis=0)
             min_clearance = np.concatenate([base_plan.min_clearance, e_clr], axis=0)
+
+            # Emergency reflex boost: if every nominal candidate physically
+            # collides, re-score extras with 1.45x reflex speed headroom to
+            # match panic actuation and find a real escape line.
+            if base_is_colliding and np.all(hard_collision):
+                saved_speed = self.max_speed_px_s
+                try:
+                    self.max_speed_px_s = saved_speed * 1.45
+                    (
+                        r_scores,
+                        r_hard,
+                        r_threat,
+                        r_wall,
+                        r_center,
+                        r_cont,
+                        _r_hit,
+                        r_clr,
+                    ) = self._score_candidates(
+                        p,
+                        extras,
+                        prediction,
+                        r_player,
+                        previous_direction,
+                        static_hazards,
+                        hazards=hazards,
+                    )
+                finally:
+                    self.max_speed_px_s = saved_speed
+                if np.any(~r_hard) or float(np.max(r_scores)) > float(np.max(scores)):
+                    n_base = base_plan.candidates.shape[0]
+                    scores[n_base:] = r_scores
+                    hard_collision[n_base:] = r_hard
+                    threat_penalty[n_base:] = r_threat
+                    wall_penalty[n_base:] = r_wall
+                    center_reward[n_base:] = r_center
+                    continuity_bonus[n_base:] = r_cont
+                    min_clearance[n_base:] = r_clr
         else:
             candidates = base_plan.candidates.copy()
             scores = base_plan.scores.copy()
@@ -701,7 +762,7 @@ class Planner:
             pool = safe_idx if safe_idx.size > 0 else np.arange(candidates.shape[0])
             order = pool[np.argsort(scores[pool])[::-1]]
             top_idx = int(order[0])
-            if bool(hard_collision[top_idx]) or float(min_clearance[top_idx]) < 65.0 * scale:
+            if bool(hard_collision[top_idx]) or float(min_clearance[top_idx]) < 85.0 * scale:
                 best_score = float(scores[top_idx])
                 within = int(np.sum(scores[order] >= best_score - cfg.escape_weight))
                 k = min(order.size, max(min(6, order.size), min(8, within)))
@@ -713,6 +774,11 @@ class Planner:
                     scores[uneval] = np.minimum(
                         scores[uneval], float(np.min(scores[eval_idx])) - 1e-6
                     )
+
+        # Gentle movement-effort bias keeps calm dodges compact and human-like
+        # instead of leaping across the arena when a nearby spot is equally safe.
+        move_dist = np.linalg.norm(candidates - p[None, :], axis=1)
+        scores -= 0.08 * np.minimum(move_dist / max(220.0 * scale, 1.0), 1.5)
 
         chosen = int(np.argmax(scores))
         return Plan(

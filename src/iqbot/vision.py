@@ -614,6 +614,15 @@ def extract_frame(
         telegraphs: list[TelegraphZone] = []
     else:
         hazard_roi = frame if full_hazard else frame[hy0:hy1, hx0:hx1]
+        # Scale minimum blob area on zoomed screens to reject tiny red specks.
+        eff_min_area = (
+            max(
+                cfg.min_blob_area,
+                int(round(cfg.min_blob_area * (expected_ball_radius / 12.0) ** 2)),
+            )
+            if expected_ball_radius > 14.0
+            else cfg.min_blob_area
+        )
         use_stride = (
             expected_ball_radius >= 18.0
             and not cfg.detect_telegraphs
@@ -625,7 +634,7 @@ def extract_frame(
             r_mask = red_mask(sub_roi, cfg)
             sub_blobs = extract_blobs(
                 r_mask,
-                max(5, cfg.min_blob_area // 4),
+                max(5, eff_min_area // 4),
                 edge_radius=expected_ball_radius * 0.5,
                 origin=(0, 0),
                 full_shape=(sub_roi.shape[0], sub_roi.shape[1]),
@@ -658,7 +667,7 @@ def extract_frame(
             r_mask = red_mask(hazard_roi, cfg)
             hazards = extract_blobs(
                 r_mask,
-                cfg.min_blob_area,
+                eff_min_area,
                 edge_radius=expected_ball_radius,
                 origin=(hx0, hy0),
                 full_shape=(frame_h, frame_w),

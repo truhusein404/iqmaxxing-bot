@@ -245,6 +245,7 @@ class BotLoop:
         self._last_unresponsive_warn = 0.0
         self._prev_check_screen: tuple[int, int] | None = None
         self._prev_check_player: np.ndarray | None = None
+        self._has_active_hazards = False
 
     # ------------------------------------------------------------------ mode helpers
     def _reset_runtime_state(self) -> None:
@@ -265,6 +266,7 @@ class BotLoop:
             self._unresponsive_frames = 0
             self._prev_check_screen = None
             self._prev_check_player = None
+            self._has_active_hazards = False
 
     def _send_local_step(self, prev_local: np.ndarray, next_local: np.ndarray) -> tuple[int, int]:
         """Dispatch one local cursor step (absolute 1:1 or closed-loop relative)."""
@@ -314,6 +316,16 @@ class BotLoop:
                     damped_step(prev_local, desired_local, dt, speed, response)
                 )
             self._cursor_float_local = next_local.copy()
+
+            if not self._custom_sensitivity:
+                tx = round(self.rect.left + float(next_local[0]))
+                ty = round(self.rect.top + float(next_local[1]))
+                if (tx, ty) == self._last_commanded_screen:
+                    if not self._has_active_hazards:
+                        return
+                    cur = self.actuator.position()
+                    if math.hypot(cur[0] - tx, cur[1] - ty) <= 1.5:
+                        return
             self._send_local_step(prev_local, next_local)
 
     def _compute_urgency(
@@ -471,8 +483,15 @@ class BotLoop:
         tracks = self.tracker.update(detections.hazards, timestamp)
         timings["tracking_ms"] = (time.perf_counter() - t) * 1000.0
 
-        # 3) Constant-velocity look-ahead (with missed-frame occlusion & lead).
+        # 3) Constant-velocity look-ahead (with missed-frame occlusion & auto lead).
         t = time.perf_counter()
+        auto_lead_s = (
+            min(
+                0.020,
+                (float(capture_ms) + timings["vision_ms"] + timings["tracking_ms"]) / 1000.0,
+            )
+            + self.config.prediction.latency_lead_s
+        )
         prediction = self.predictor.predict(
             tracks,
             self.width,
@@ -480,6 +499,7 @@ class BotLoop:
             self.geometry.ball_radius,
             playfield=self.playfield,
             now=timestamp,
+            lead_s=auto_lead_s,
         )
         timings["prediction_ms"] = (time.perf_counter() - t) * 1000.0
 
@@ -501,10 +521,36 @@ class BotLoop:
             player_radius = self._last_player_radius
             player_fallback = True
 
+        # Active-hazard flag: governs anti-sabotage defense vs calm menu yielding.
+        scale = float(self.geometry.scale)
+        static_hazards = (
+            [(z.cx, z.cy, z.radius) for z in detections.telegraphs]
+            if detections.telegraphs
+            else None
+        )
+        active_hazards = bool(static_hazards)
+        if not active_hazards:
+            speed_thresh = 40.0 * scale
+            near_thresh = 200.0 * scale
+            for tr in tracks:
+                if tr.confirmed and math.hypot(tr.vx, tr.vy) >= speed_thresh:
+                    active_hazards = True
+                    break
+                if math.hypot(tr.x - player_pos[0], tr.y - player_pos[1]) <= near_thresh:
+                    active_hazards = True
+                    break
+        self._has_active_hazards = active_hazards
+
         # Custom sensitivity: re-sync dot position and calibrate gain online.
         if self._custom_sensitivity:
             with self._motion_lock:
                 if not player_fallback:
+                    if (
+                        active_hazards
+                        and float(np.linalg.norm(player_pos - self._cursor_float_local))
+                        > 12.0 * scale
+                    ):
+                        self._urgency = 1.0
                     self._missed_player_frames = 0
                     self._cursor_float_local = self._clamp_local(player_pos)
                     if self._prev_obs_player is not None:
@@ -524,9 +570,8 @@ class BotLoop:
                     self._missed_player_frames += 1
 
         # Read cursor position once before planning so an external mouse jump
-        # clears stale target/heading/momentum immediately on this frame.
-        # Ignore async SendInput lag by comparing against both the returned
-        # cursor position and the last commanded target pixel.
+        # clears stale target/heading/momentum when calm, or triggers instant
+        # anti-sabotage recovery when hazards are active.
         current_screen = self.actuator.position()
         current_local = self._clamp_local(self._screen_to_local(current_screen))
         if not self._custom_sensitivity:
@@ -542,21 +587,21 @@ class BotLoop:
                     ext_jump = min(
                         math.hypot(current_screen[0] - r[0], current_screen[1] - r[1]) for r in refs
                     )
-                    if ext_jump > 1.5 and not self._pacer_running:
-                        self._cursor_float_local = current_local.copy()
                     if ext_jump > 15.0:
+                        if active_hazards:
+                            # Anti-sabotage: hold our safe line & velocity, spike reflex urgency.
+                            self._urgency = 1.0
+                        else:
+                            # Calm / menu: yield cleanly to the user's cursor.
+                            self._cursor_float_local = current_local.copy()
+                            self._prev_target = None
+                            self._prev_direction = None
+                            self.humanizer.reset_velocity()
+                    elif ext_jump > 1.5 and not self._pacer_running:
                         self._cursor_float_local = current_local.copy()
-                        self._prev_target = None
-                        self._prev_direction = None
-                        self.humanizer.reset_velocity()
 
         # 5) Candidate scoring and selection.
         t = time.perf_counter()
-        static_hazards = (
-            [(z.cx, z.cy, z.radius) for z in detections.telegraphs]
-            if detections.telegraphs
-            else None
-        )
         # Never let anti-aliasing / partial white-threshold area shrink the
         # player's hit radius below the geometry-derived reference.
         eff_player_radius = max(player_radius, self.geometry.player_radius)

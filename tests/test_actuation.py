@@ -299,3 +299,24 @@ def test_cursor_pacer_ticks_pauses_and_stops() -> None:
     time.sleep(0.05)
     assert len(ticks) == count_paused
     pacer.stop()
+
+
+def test_smoothdamp_accel_cap_prevents_teleporting_and_rounds_turns() -> None:
+    cfg = HumanizeSettings(enabled=True, inertia_s=0.028, arc_strength=0.0, target_smooth_s=0.035)
+    h = Humanizer(cfg, seed=11)
+    dt = 1.0 / 240.0
+    pos = np.array([100.0, 100.0])
+    positions = [pos.copy()]
+    # Move right first, then abruptly command a 90-degree turn straight down.
+    for i in range(120):
+        tgt = (300.0, 100.0) if i < 40 else (pos[0], 300.0)
+        pos = h.step_cursor(pos, tgt, dt, 650.0, 0.045, urgency=0.2)
+        positions.append(pos.copy())
+    arr = np.asarray(positions)
+    steps = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+    # Bounded step per 240 Hz tick (no teleport jumps).
+    assert float(steps.max()) <= 650.0 * dt + 0.25
+    # Verify smooth acceleration ramp (first step is far smaller than peak step).
+    assert steps[0] < steps.max() * 0.5
+    # Verify zero overshoot when arriving along X before the turn.
+    assert arr[40, 0] <= 300.0 + 1e-6
