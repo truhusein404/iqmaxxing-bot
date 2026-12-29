@@ -417,7 +417,7 @@ class Humanizer:
         clamped_dt = min(dt, 0.1)
 
         # Emergency reflex mode: zero target smoothing and zero inertia lag.
-        if u >= 0.75:
+        if u >= 0.85:
             self._filtered_target = tgt.copy()
             next_pos = damped_step(cur, tgt, clamped_dt, max_speed_px_s, response_s)
             self._velocity = (next_pos - cur) / max(clamped_dt, 1e-4)

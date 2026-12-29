@@ -146,7 +146,7 @@ Always calibrate the **whole 660×540 arena border**, including when playing Ran
 
 ## Configuration (`config.toml`)
 
-Every setting in [config.toml](config.toml) is optional and validated at startup. Key `v0.7.0` defaults:
+Every setting in [config.toml](config.toml) is optional and validated at startup. Key `v0.7.1` defaults:
 
 | Section | Key(s) | Default | Purpose |
 | --- | --- | --- | --- |
@@ -154,11 +154,11 @@ Every setting in [config.toml](config.toml) is optional and validated at startup
 | `vision` | `red_mode`, `red_min_r*`, `white_min` | `"bgr"`, 165/55/55, 225 | Hazard and player color thresholds |
 | `vision` | `split_merged_blobs` | `true` | Distance-transform overlap splitting |
 | `vision` | `detect_telegraphs`, `telegraph_*` | `false`, 110/30/30, 40, 0.55 | Opt-in faint-red warning ring detection |
-| `tracking` | `gate_px_at_60fps`, `uncertain_margin_px`, `bounce_snap_speed_px_s` | 65, 20, 220 | Association gate, tentative buffer, bounce snap |
+| `tracking` | `gate_px_at_60fps`, `uncertain_margin_px`, `bounce_snap_speed_px_s` | 65, 16, 220 | Association gate, tentative buffer, bounce snap |
 | `prediction` | `horizon_s`, `step_s`, `bounce_mode`, `latency_lead_s` | 0.85, 0.05, `"despawn"`, 0.0 | Look-ahead window, wall mode, extra lead |
-| `planner` | `safety_margin_px`, `wall_penalty_weight`, `target_hysteresis`, `escape_weight`, `escape_probe_radius_px`, `refine_tight_clearance_px` | 10, 11, 0.03, 12, 48, 38 | Safety buffer, wall repulsion, trap avoidance, polish trigger |
-| `actuation` | `max_speed_px_s`, `response_s`, `in_game_sensitivity`, `smooth_hz` | 1500, 0.016, 1.0, 240 | High-speed reflex servo, sensitivity mode, 240 Hz pacer |
-| `humanize` | `enabled`, `jitter_px`, `inertia_s`, `arc_strength`, `calm_speed_scale`, `panic_speed_scale`, `panic_response_scale`, `target_smooth_s` | `true`, 0.8, 0.008, 0.025, 0.95, 1.45, 0.45, 0.008 | Light calm naturalism with zero-lag emergency override |
+| `planner` | `safety_margin_px`, `wall_penalty_weight`, `target_hysteresis`, `continuity_weight`, `escape_weight`, `escape_probe_radius_px`, `refine_tight_clearance_px` | 10, 8.5, 0.08, 0.30, 1.6, 40, 28 | Safety buffer, wall repulsion, calm commitment, trap-only lookahead |
+| `actuation` | `max_speed_px_s`, `response_s`, `in_game_sensitivity`, `smooth_hz` | 780, 0.032, 1.0, 240 | Servo-matched responsive speed, sensitivity mode, 240 Hz pacer |
+| `humanize` | `enabled`, `jitter_px`, `inertia_s`, `arc_strength`, `calm_speed_scale`, `panic_speed_scale`, `panic_response_scale`, `target_smooth_s` | `true`, 0.8, 0.012, 0.025, 0.94, 1.15, 0.78, 0.012 | Smooth calm motion with matched emergency reflexes |
 | `capture` | `backend`, `target_fps` | `"auto"`, 240 | DXcam → BetterCam → `mss` capture rate |
 
 Radii, gates, speeds, and margins scale automatically with the calibrated arena width (reference 660×540).

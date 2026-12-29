@@ -217,7 +217,7 @@ def test_missing_white_dot_uses_last_cursor_position_fallback() -> None:
         int(round(LEFT + expected_local[0])),
         int(round(TOP + expected_local[1])),
     )
-    assert cfg.actuation.max_speed_px_s == 1500.0
+    assert cfg.actuation.max_speed_px_s == 780.0
     assert loop.stats.fallback_frames == 1
     assert loop.stats.frames == 1
 

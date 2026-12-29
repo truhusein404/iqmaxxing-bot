@@ -222,7 +222,7 @@ class Planner:
         hit = radii + ball_r + self.safety_margin_px
         hit = hit + np.where(prediction.confirmed, 0.0, self.uncertain_margin_px)
         if prediction.speeds is not None:
-            hit = hit + 0.018 * np.asarray(prediction.speeds, dtype=np.float64)
+            hit = hit + 0.008 * np.asarray(prediction.speeds, dtype=np.float64)
         return hit
 
     @staticmethod
@@ -279,7 +279,7 @@ class Planner:
             hit_r = phys_r + self.safety_margin_px
             hit_r = hit_r + np.where(prediction.confirmed, 0.0, self.uncertain_margin_px)
             if prediction.speeds is not None:
-                hit_r = hit_r + 0.018 * np.asarray(prediction.speeds, dtype=np.float64)
+                hit_r = hit_r + 0.008 * np.asarray(prediction.speeds, dtype=np.float64)
             hit_parts.append(hit_r)
             phys_parts.append(phys_r)
 
@@ -525,10 +525,9 @@ class Planner:
         probe_hit = np.any(valid_r & (dist_sq < esc_radii_sq[None, :, None]), axis=(1, 2))
         probe_hit = probe_hit.reshape(k_count, n_dirs)
         escape_ratio = np.mean(in_bounds & ~probe_hit, axis=1)  # (K,)
-        # Penalize when fewer than 5/8 exits remain open; steep cliff below 2/8.
+        # Smooth quadratic trap penalty when fewer than 5/8 exits stay open.
         trap_severity = np.clip((0.625 - escape_ratio) / 0.625, 0.0, 1.0)
-        dead_end_cliff = 2.0 * np.clip((0.25 - escape_ratio) / 0.25, 0.0, 1.0)
-        return self.cfg.escape_weight * (trap_severity + dead_end_cliff)
+        return self.cfg.escape_weight * (trap_severity * trap_severity)
 
     def _two_stage_mpc(
         self,
@@ -613,8 +612,8 @@ class Planner:
         a4_off = a4 + (np.pi / 4.0)
         offs = np.concatenate(
             [
-                (65.0 * scale) * np.column_stack((np.cos(a4), np.sin(a4))),
-                (145.0 * scale) * np.column_stack((np.cos(a4_off), np.sin(a4_off))),
+                (45.0 * scale) * np.column_stack((np.cos(a4), np.sin(a4))),
+                (90.0 * scale) * np.column_stack((np.cos(a4_off), np.sin(a4_off))),
             ],
             axis=0,
         )  # (8, 2)
@@ -886,37 +885,29 @@ class Planner:
         tight_threshold = cfg.refine_tight_clearance_px * scale
         base_is_colliding = bool(base_plan.hard_collision[base_chosen])
         base_clr = float(base_plan.min_clearance[base_chosen])
+        base_stay_hit = bool(base_plan.hard_collision[0])
+        angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+        unit = np.column_stack((np.cos(angles), np.sin(angles)))
+
+        # Compact micro-dodge rings (15px & 40px) whenever nearby danger exists.
+        if base_is_colliding or base_clr < 55.0 * scale or base_stay_hit:
+            extras_list.extend(np.clip(p[None, :] + (15.0 * scale) * unit, lo, hi))
+            extras_list.extend(np.clip(p[None, :] + (40.0 * scale) * unit, lo, hi))
+
         if base_is_colliding or base_clr < tight_threshold:
-            angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
-            unit = np.column_stack((np.cos(angles), np.sin(angles)))
             ring = np.clip(base_plan.target[None, :] + (12.0 * scale) * unit, lo, hi)
             extras_list.extend(ring)
-            mid_ring = np.clip(base_plan.target[None, :] + (26.0 * scale) * unit, lo, hi)
-            extras_list.extend(mid_ring)
-            micro_ring = np.clip(p[None, :] + (15.0 * scale) * unit, lo, hi)
-            extras_list.extend(micro_ring)
+            if base_is_colliding:
+                # Medium polish + outer emergency escape ring ONLY when all inner collide.
+                mid_ring = np.clip(base_plan.target[None, :] + (26.0 * scale) * unit, lo, hi)
+                outer_ring = np.clip(p[None, :] + (180.0 * scale) * unit, lo, hi)
+                extras_list.extend(mid_ring)
+                extras_list.extend(outer_ring)
 
-        # Always add a 12-point outer relocation ring + 5 global safe-haven anchors
-        # so the planner can escape deep pincers and corner traps immediately.
-        outer_angles = np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)
-        outer_unit = np.column_stack((np.cos(outer_angles), np.sin(outer_angles)))
-        outer_ring = np.clip(p[None, :] + (200.0 * scale) * outer_unit, lo, hi)
-        extras_list.extend(outer_ring)
-        for qx, qy in (
-            (0.30, 0.30),
-            (0.70, 0.30),
-            (0.30, 0.70),
-            (0.70, 0.70),
+        # Compact perpendicular sidesteps relative to the 2 deadliest approaching balls.
+        if prediction.n_balls > 0 and (
+            base_is_colliding or base_clr < 55.0 * scale or base_stay_hit
         ):
-            anchor = np.array(
-                [self.x0 + qx * self.width, self.y0 + qy * self.height], dtype=np.float64
-            )
-            extras_list.append(np.clip(anchor, lo, hi))
-        if float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale:
-            extras_list.append(center)
-
-        # Explicit perpendicular sidesteps relative to the 2 deadliest approaching balls.
-        if prediction.n_balls > 0 and (base_is_colliding or base_clr < 75.0 * scale):
             pos_arr = np.asarray(prediction.positions, dtype=np.float64)
             valid_arr = np.asarray(prediction.valid, dtype=bool)
             d_mat = np.linalg.norm(pos_arr - p[None, None, :], axis=-1)
@@ -936,9 +927,15 @@ class Planner:
                         perp = np.array(
                             [-vel_est[1] / v_norm, vel_est[0] / v_norm], dtype=np.float64
                         )
-                        for dist_s in (30.0 * scale, 65.0 * scale, 115.0 * scale):
+                        for dist_s in (20.0 * scale, 45.0 * scale, 78.0 * scale):
                             extras_list.append(np.clip(p + perp * dist_s, lo, hi))
                             extras_list.append(np.clip(p - perp * dist_s, lo, hi))
+
+        if (
+            float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale
+            and float(np.linalg.norm(p - center)) <= 105.0 * scale
+        ):
+            extras_list.append(center)
 
         times = np.asarray(prediction.times, dtype=np.float64)
         hazards = self._build_hazards(prediction, r_player, static_hazards)
@@ -989,7 +986,12 @@ class Planner:
             hit_radii = base_plan.hit_radii.copy()
             min_clearance = base_plan.min_clearance.copy()
 
-        # 2-ply escape-space lookahead to avoid boxing into pincers or corners.
+        # Prefer compact, surgical dodges over long leaps when equally safe.
+        move_dist = np.linalg.norm(candidates - p[None, :], axis=1)
+        excess = np.maximum(0.0, move_dist - 25.0 * scale)
+        scores -= 0.26 * np.minimum(excess / max(110.0 * scale, 1.0), 1.6)
+
+        # Trap-only 2-ply escape-space lookahead.
         if (
             cfg.escape_weight > 0.0
             and hazards is not None
@@ -1002,12 +1004,12 @@ class Planner:
             top_idx = int(order[0])
             if (
                 bool(hard_collision[top_idx])
-                or float(min_clearance[top_idx]) < 130.0 * scale
-                or float(wall_penalty[top_idx]) > 0.5
+                or float(min_clearance[top_idx]) < 65.0 * scale
+                or float(wall_penalty[top_idx]) > 1.5
             ):
                 best_score = float(scores[top_idx])
                 within = int(np.sum(scores[order] >= best_score - cfg.escape_weight))
-                k = min(order.size, max(min(6, order.size), min(10, within)))
+                k = min(order.size, max(min(6, order.size), min(8, within)))
                 eval_idx = order[:k]
                 esc_pen = self._escape_penalties(p, candidates, eval_idx, times, hazards)
                 scores[eval_idx] -= esc_pen
@@ -1017,64 +1019,18 @@ class Planner:
                         scores[uneval], float(np.min(scores[eval_idx])) - 1e-6
                     )
 
-        # 2-stage receding-horizon MPC continuation when every stationary point
-        # collides or clearance is razor-thin.
-        if hazards is not None and times.size >= 4:
-            safe_mask = ~hard_collision
-            need_mpc = (not np.any(safe_mask)) or (
-                float(np.max(min_clearance[safe_mask])) < 14.0 * scale
-            )
-            if need_mpc:
-                scores, hard_collision, min_clearance, _found_safe = self._two_stage_mpc(
-                    p,
-                    candidates,
-                    scores,
-                    hard_collision,
-                    min_clearance,
-                    times,
-                    hazards,
-                )
-
-        # Matched emergency panic-speed pass if all nominal candidates still collide.
-        if hazards is not None and np.all(hard_collision):
-            (
-                p_scores,
-                p_hard,
-                p_threat,
-                p_wall,
-                p_center,
-                p_cont,
-                _p_hit_r,
-                p_clr,
-            ) = self._score_candidates(
+        # 2-stage receding-horizon MPC continuation only when all 1-stage
+        # candidates collide.
+        if hazards is not None and times.size >= 4 and np.all(hard_collision):
+            scores, hard_collision, min_clearance, _found_safe = self._two_stage_mpc(
                 p,
                 candidates,
-                prediction,
-                r_player,
-                previous_direction,
-                static_hazards,
-                hazards=hazards,
-                speed_scale=1.45,
-                response_scale=0.45,
+                scores,
+                hard_collision,
+                min_clearance,
+                times,
+                hazards,
             )
-            if (not np.all(p_hard)) or float(np.max(p_scores)) > float(np.max(scores)):
-                scores = p_scores
-                hard_collision = p_hard
-                threat_penalty = p_threat
-                wall_penalty = p_wall
-                center_reward = p_center
-                continuity_bonus = p_cont
-                min_clearance = p_clr
-
-        # Tiny effort tiebreaker only on genuinely comfortable candidates.
-        move_dist = np.linalg.norm(candidates - p[None, :], axis=1)
-        excess = np.maximum(0.0, move_dist - 25.0 * scale)
-        comfy = (~hard_collision) & (min_clearance > 70.0 * scale)
-        scores = np.where(
-            comfy,
-            scores - 0.02 * np.minimum(excess / max(150.0 * scale, 1.0), 1.0),
-            scores,
-        )
 
         chosen = int(np.argmax(scores))
         return Plan(

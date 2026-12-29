@@ -357,16 +357,20 @@ class BotLoop:
         else:
             chosen = plan.chosen_index
             scale = float(self.geometry.scale)
-            min_clr = min(float(plan.min_clearance[chosen]), float(plan.min_clearance[0]))
-            in_danger = bool(plan.hard_collision[chosen]) or bool(plan.hard_collision[0])
-            hi = 95.0 * scale
-            lo = 35.0 * scale
-            if in_danger or min_clr <= lo:
+            clr_chosen = float(plan.min_clearance[chosen])
+            clr_stay = float(plan.min_clearance[0])
+            in_danger = bool(plan.hard_collision[chosen]) or (
+                bool(plan.hard_collision[0]) and clr_stay <= -4.0 * scale
+            )
+            eff_clr = min(clr_chosen, max(clr_stay, 0.0) + 12.0 * scale)
+            hi = 70.0 * scale
+            lo = 20.0 * scale
+            if in_danger or clr_chosen <= lo:
                 raw = 1.0
-            elif min_clr >= hi:
+            elif eff_clr >= hi:
                 raw = 0.0
             else:
-                raw = (hi - min_clr) / max(hi - lo, 1e-6)
+                raw = (hi - eff_clr) / max(hi - lo, 1e-6)
         decayed = self._urgency * math.exp(-max(0.0, float(dt)) / 0.35)
         self._urgency = max(raw, decayed)
         return self._urgency
@@ -505,9 +509,9 @@ class BotLoop:
         t = time.perf_counter()
         pipeline_s = (float(capture_ms) + timings["vision_ms"] + timings["tracking_ms"]) / 1000.0
         if self._pacer_running:
-            auto_lead_s = min(0.025, 0.012 + pipeline_s) + self.config.prediction.latency_lead_s
+            auto_lead_s = min(0.014, 0.004 + pipeline_s) + self.config.prediction.latency_lead_s
         else:
-            auto_lead_s = min(0.015, pipeline_s) + self.config.prediction.latency_lead_s
+            auto_lead_s = min(0.010, pipeline_s) + self.config.prediction.latency_lead_s
         prediction = self.predictor.predict(
             tracks,
             self.width,
@@ -603,7 +607,7 @@ class BotLoop:
                     ext_jump = min(
                         math.hypot(current_screen[0] - r[0], current_screen[1] - r[1]) for r in refs
                     )
-                    if ext_jump > 15.0:
+                    if ext_jump > max(15.0, 15.0 * scale):
                         if active_hazards:
                             # Anti-sabotage: hold our safe line & velocity, spike reflex urgency.
                             self._urgency = 1.0
@@ -622,14 +626,6 @@ class BotLoop:
         # player's hit radius below the geometry-derived reference.
         eff_player_radius = max(player_radius, self.geometry.player_radius)
         plan_player_pos = player_pos
-        if (
-            self._pacer_running
-            and not self._custom_sensitivity
-            and self._unresponsive_frames == 0
-            and not player_fallback
-            and float(np.linalg.norm(current_local - player_pos)) <= 45.0 * scale
-        ):
-            plan_player_pos = current_local
         # If we have already arrived within a couple pixels of the previous
         # target, ignore the stale heading so continuity_bonus cannot slingshot
         # the player past the destination it just reached.

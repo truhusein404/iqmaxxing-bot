@@ -49,7 +49,7 @@ max_missed_frames = 2           # drop a track on its 3rd missed frame
 velocity_ema_alpha = 0.4
 radius_ema_alpha = 0.35
 reset_gap_s = 0.15              # restart tracking after a stutter this long
-uncertain_margin_px = 20.0      # extra hit buffer until frame 2 confirms velocity
+uncertain_margin_px = 16.0      # extra hit buffer until frame 2 confirms velocity
 bounce_snap_speed_px_s = 220.0  # snap velocity on instant wall-bounce reversals (0 disables)
 
 [prediction]
@@ -78,14 +78,14 @@ hard_penalty = 1000000.0
 threat_weight = 40.0
 threat_decay_per_s = 2.0        # w(tau) = exp(-2*tau)
 wall_clearance_px = 78.0
-wall_penalty_weight = 11.0
+wall_penalty_weight = 8.5
 corner_penalty_multiplier = 2.0
 center_weight = 0.6
-continuity_weight = 0.25
-target_hysteresis = 0.03        # stick with safe previous target to stop twitching
-escape_weight = 12.0            # 2-ply penalty for boxed-in/trapped candidates
-escape_probe_radius_px = 48.0   # escape probe radius around future midpoint
-refine_tight_clearance_px = 38.0 # run precision polish ring below this clearance
+continuity_weight = 0.30
+target_hysteresis = 0.08        # stick with safe previous target to stop twitching
+escape_weight = 1.6             # 2-ply penalty for boxed-in/trapped candidates
+escape_probe_radius_px = 40.0   # escape probe radius around future midpoint
+refine_tight_clearance_px = 28.0 # run precision polish ring below this clearance
 # NOTE: the planner simulates the player with the [actuation] servo limits
 # below, so planned paths match real cursor motion at every frame rate.
 
@@ -93,8 +93,8 @@ refine_tight_clearance_px = 38.0 # run precision polish ring below this clearanc
 mode = "absolute"               # "absolute" (recommended) or "relative"
 # Cursor servo shared with the planner: first-order response (response_s)
 # capped at max_speed_px_s. Both are per-second, so 60/144/240 FPS behave alike.
-max_speed_px_s = 1500.0
-response_s = 0.016
+max_speed_px_s = 780.0
+response_s = 0.032
 in_game_sensitivity = 1.0       # 1.0 = direct cursor; != 1.0 = closed-loop relative
 smooth_hz = 240                 # background cursor interpolation rate (0 disables)
 
@@ -102,16 +102,16 @@ smooth_hz = 240                 # background cursor interpolation rate (0 disabl
 enabled = true
 jitter_px = 0.8                 # smooth target jitter (OU process)
 jitter_correlation_s = 0.18
-speed_variation = 0.04          # +/- 4% speed cap
-response_variation = 0.05       # +/- 5% response time
+speed_variation = 0.03          # +/- 3% speed cap
+response_variation = 0.04       # +/- 4% response time
 update_s = 0.25
-inertia_s = 0.008               # neuromuscular velocity smoothing (0 disables)
+inertia_s = 0.012               # neuromuscular velocity smoothing (0 disables)
 arc_strength = 0.025            # subtle curved wrist arc on calm sweeps
-calm_speed_scale = 0.95         # relaxed pacing when safe
-panic_speed_scale = 1.45        # emergency reflex flick headroom
-panic_response_scale = 0.45     # tighter response time under danger
+calm_speed_scale = 0.94         # relaxed pacing when safe
+panic_speed_scale = 1.15        # emergency reflex flick headroom
+panic_response_scale = 0.78     # tighter response time under danger
 idle_settle_px = 3.0            # soft settling near target when calm
-target_smooth_s = 0.008         # urgency-adaptive target low-pass smoothing
+target_smooth_s = 0.012         # urgency-adaptive target low-pass smoothing
 
 [capture]
 backend = "auto"                # "auto" -> DXcam, BetterCam, mss

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1 - 2026-12-29
+
+### Fixed
+- **Eliminated v0.7.0 big jumps & speed overshoot in live play**:
+  - Removed the permanent `200 * scale` outer ring, 4 quadrant anchors, and mismatched `1.45×` emergency speed re-scoring pass from `Planner.refine_plan`. The `180 * scale` outer emergency ring now only activates when all 63 inner candidates collide.
+  - Restored compact-dodge distance preference (`-0.26 * min(excess / 110, 1.6)` past `25 * scale`) and added compact micro-dodge rings (`15 * scale`, `40 * scale`) plus tighter perpendicular sidesteps (`20, 45, 78 * scale`) and compact 2-stage MPC pivots (`45, 90 * scale`).
+  - Re-balanced 2-ply trap lookahead to a smooth quadratic penalty only below `4/8` open exits (`escape_weight = 1.6`, `escape_probe_radius_px = 40.0`, no dead-end cliff).
+  - Tightened speed-proportional safety margin (`0.018` → `0.008 * speed`), `uncertain_margin_px` (`20.0` → `16.0`), and `auto_lead_s` (capped at `14 ms` with pacer / `10 ms` without) so compact safe gaps stay open.
+  - Matched servo speed & response to smooth controllable live play (`max_speed_px_s = 780.0`, `response_s = 0.032`, `panic_speed_scale = 1.15`, `panic_response_scale = 0.78`, `target_hysteresis = 0.08`, `continuity_weight = 0.30`).
+  - Scaled the external mouse-jump anti-sabotage threshold by `geometry.scale` (`max(15.0, 15.0 * scale)`) and removed the live `current_local` planner override so player and ball positions remain temporally synchronized.
+
 ## 0.7.0 - 2026-12-29
 
 ### Added

@@ -751,9 +751,8 @@ def test_refine_plan_escape_lookahead_avoids_trapped_corner_pocket() -> None:
     pred = predict(balls, horizon=0.85, step=0.05)
     base = planner.plan(player, pred)
     refined = planner.refine_plan(player, pred, base)
-    # Escape lookahead should prefer moving farther from the corner than the
-    # tight corner pocket.
-    assert np.linalg.norm(refined.target) > 65.0
+    # Escape lookahead should reject the tight corner pocket (12, 12).
+    assert np.linalg.norm(refined.target) > 60.0
     assert not refined.hard_collision[refined.chosen_index]
 
 
@@ -799,10 +798,10 @@ def test_refine_plan_adds_outer_emergency_ring_when_all_inner_collide() -> None:
     base = planner.plan(player, pred)
     assert base.hard_collision.all()
     refined = planner.refine_plan(player, pred, base)
-    # 17 base + 8 tight polish + 8 mid + 8 micro + 12 outer emergency (200 px) + anchors
-    assert refined.candidates.shape[0] > base.candidates.shape[0] + 12
+    # 17 base + 8 micro + 8 outer-micro + 8 tight + 8 mid + 8 outer emergency (180 px)
+    assert refined.candidates.shape[0] > base.candidates.shape[0] + 8
     max_dist = float(np.max(np.linalg.norm(refined.candidates - player, axis=1)))
-    assert max_dist == pytest.approx(200.0, abs=1.0)
+    assert max_dist == pytest.approx(180.0, abs=1.0)
 
 
 def test_speed_proportional_hit_margin_inflates_fast_balls_only() -> None:
@@ -813,7 +812,19 @@ def test_speed_proportional_hit_margin_inflates_fast_balls_only() -> None:
     pred = predict([stationary, fast], horizon=0.1, step=0.05)
     plan = planner.plan(np.array([330.0, 270.0]), pred)
     assert plan.hit_radii[0] == pytest.approx(6.0 + 12.0 + 10.0)
-    assert plan.hit_radii[1] == pytest.approx(6.0 + 12.0 + 10.0 + 0.018 * 500.0)
+    assert plan.hit_radii[1] == pytest.approx(6.0 + 12.0 + 10.0 + 0.008 * 500.0)
+
+
+def test_refine_plan_no_big_jumps_on_simple_single_ball_dodge() -> None:
+    g = geometry()
+    planner = Planner(PlanningSettings(), g)
+    player = np.array([330.0, 270.0])
+    ball = track(330.0, 130.0, vx=0.0, vy=420.0)
+    pred = predict([ball], horizon=0.85, step=0.05)
+    base = planner.plan(player, pred)
+    refined = planner.refine_plan(player, pred, base)
+    assert not refined.hard_collision[refined.chosen_index]
+    assert float(np.linalg.norm(refined.target - player)) < 75.0
 
 
 def test_severity_penalty_prefers_far_future_collision_over_imminent_graze() -> None:
