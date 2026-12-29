@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "iqbot"
 dynamic = ["version"]
-description = "Low-latency, vision-only arena dodge bot for playiqmaxxing.com"
+description = "Unbeatable vision-only AI dodge bot for playiqmaxxing.com (IQMAXXING) — 240Hz computer vision, 2-stage MPC trajectory planner, Ranked 1v1 & Solo modes"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -13,8 +13,16 @@ license-files = ["LICENSE"]
 authors = [{ name = "Houssein" }]
 keywords = [
   "iqmaxxing",
+  "playiqmaxxing",
+  "iqmaxxing-bot",
   "dodge-bot",
+  "game-bot",
+  "ai-bot",
   "computer-vision",
+  "opencv",
+  "dxcam",
+  "mpc",
+  "trajectory-planning",
   "screen-capture",
   "automation",
   "windows",

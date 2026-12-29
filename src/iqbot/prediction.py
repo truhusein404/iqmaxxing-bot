@@ -34,6 +34,8 @@ class Prediction:
     # check the path from the current position to the first prediction sample
     # continuously instead of only at discrete future samples.
     starts: np.ndarray | None = None
+    # Speed magnitudes (px/s) per tracked ball at tau = 0 (0.0 for tentative).
+    speeds: np.ndarray | None = None
 
     @property
     def n_balls(self) -> int:
@@ -149,6 +151,7 @@ class BallPredictor:
                 confirmed=np.empty((0,), dtype=bool),
                 track_ids=np.empty((0,), dtype=np.int64),
                 starts=np.empty((0, 2), dtype=np.float64),
+                speeds=np.empty((0,), dtype=np.float64),
             )
 
         radii = np.array([t.radius for t in tracks], dtype=np.float64)
@@ -159,6 +162,7 @@ class BallPredictor:
         # A one-frame-old ball has no trustworthy direction yet: hold it still
         # and let the planner inflate its safety margin until frame two.
         vel[~confirmed] = 0.0
+        speeds = np.hypot(vel[:, 0], vel[:, 1])
 
         half = playfield is not None and playfield.is_half
         bounce = (not half) and self.cfg.bounce_mode == "bounce"
@@ -233,4 +237,5 @@ class BallPredictor:
             confirmed=confirmed,
             track_ids=ids,
             starts=starts,
+            speeds=speeds,
         )

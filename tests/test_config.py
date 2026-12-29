@@ -24,8 +24,8 @@ def test_defaults_validate_and_match_spec() -> None:
     assert cfg.planner.safety_margin_px == pytest.approx(10.0)
     assert cfg.planner.ring_radii == (25.0, 65.0, 120.0)
     assert 1 + sum(cfg.planner.ring_angles) == 63
-    assert cfg.actuation.max_speed_px_s == pytest.approx(650.0)
-    assert cfg.actuation.response_s == pytest.approx(0.045)
+    assert cfg.actuation.max_speed_px_s == pytest.approx(1500.0)
+    assert cfg.actuation.response_s == pytest.approx(0.016)
     assert cfg.prediction.bounce_mode == "despawn"
 
 

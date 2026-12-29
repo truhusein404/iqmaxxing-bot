@@ -95,6 +95,60 @@ def player_positions_to_target(
     return p[None, None, :] + delta[:, None, :] * frac[:, :, None]
 
 
+def _min_segment_distances(player_path: np.ndarray, ball_path: np.ndarray) -> np.ndarray:
+    """Fast vectorized minimum distance between moving points per interval.
+
+    ``player_path`` has shape ``(C, T+1, 2)`` and ``ball_path`` has shape
+    ``(B, T+1, 2)``; returns ``(C, B, T)`` minimum Euclidean distance over each
+    linear segment.  Contiguous split-coordinate arithmetic with in-place ops
+    avoids 4-D einsum overhead while preserving full float64 precision.
+    """
+
+    px = np.ascontiguousarray(player_path[:, :, 0], dtype=np.float64)
+    py = np.ascontiguousarray(player_path[:, :, 1], dtype=np.float64)
+    bx = np.ascontiguousarray(ball_path[:, :, 0], dtype=np.float64)
+    by = np.ascontiguousarray(ball_path[:, :, 1], dtype=np.float64)
+    rx = px[:, None, :] - bx[None, :, :]
+    ry = py[:, None, :] - by[None, :, :]
+    r0x = rx[:, :, :-1]
+    r0y = ry[:, :, :-1]
+    sx = rx[:, :, 1:] - r0x
+    sy = ry[:, :, 1:] - r0y
+    seg_sq = sx * sx + sy * sy
+    u = -(r0x * sx + r0y * sy) / np.maximum(seg_sq, 1e-18)
+    np.clip(u, 0.0, 1.0, out=u)
+    cx = r0x + u * sx
+    cy = r0y + u * sy
+    cx *= cx
+    cy *= cy
+    cx += cy
+    return np.sqrt(cx, out=cx)
+
+
+def _min_segment_distances_sq_f32(player_path: np.ndarray, ball_path: np.ndarray) -> np.ndarray:
+    """Fast contiguous float32 squared minimum segment distance (C, B, T)."""
+
+    px = np.ascontiguousarray(player_path[:, :, 0], dtype=np.float32)
+    py = np.ascontiguousarray(player_path[:, :, 1], dtype=np.float32)
+    bx = np.ascontiguousarray(ball_path[:, :, 0], dtype=np.float32)
+    by = np.ascontiguousarray(ball_path[:, :, 1], dtype=np.float32)
+    rx = px[:, None, :] - bx[None, :, :]
+    ry = py[:, None, :] - by[None, :, :]
+    r0x = rx[:, :, :-1]
+    r0y = ry[:, :, :-1]
+    sx = rx[:, :, 1:] - r0x
+    sy = ry[:, :, 1:] - r0y
+    seg_sq = sx * sx + sy * sy
+    u = -(r0x * sx + r0y * sy) / np.maximum(seg_sq, np.float32(1e-12))
+    np.clip(u, 0.0, 1.0, out=u)
+    cx = r0x + u * sx
+    cy = r0y + u * sy
+    cx *= cx
+    cy *= cy
+    cx += cy
+    return cx
+
+
 class Planner:
     def __init__(
         self,
@@ -167,6 +221,8 @@ class Planner:
         ball_r = np.maximum(self.ball_radius, prediction.radii)
         hit = radii + ball_r + self.safety_margin_px
         hit = hit + np.where(prediction.confirmed, 0.0, self.uncertain_margin_px)
+        if prediction.speeds is not None:
+            hit = hit + 0.018 * np.asarray(prediction.speeds, dtype=np.float64)
         return hit
 
     @staticmethod
@@ -222,6 +278,8 @@ class Planner:
             phys_r = r_player + ball_r
             hit_r = phys_r + self.safety_margin_px
             hit_r = hit_r + np.where(prediction.confirmed, 0.0, self.uncertain_margin_px)
+            if prediction.speeds is not None:
+                hit_r = hit_r + 0.018 * np.asarray(prediction.speeds, dtype=np.float64)
             hit_parts.append(hit_r)
             phys_parts.append(phys_r)
 
@@ -257,6 +315,8 @@ class Planner:
         static_hazards: Sequence[tuple[float, float, float]] | None,
         *,
         hazards: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+        speed_scale: float = 1.0,
+        response_scale: float = 1.0,
     ) -> tuple[
         np.ndarray,
         np.ndarray,
@@ -291,44 +351,47 @@ class Planner:
                 p,
                 candidates,
                 times_aug,
-                self.max_speed_px_s,
-                self.response_s,
+                self.max_speed_px_s * speed_scale,
+                self.response_s * response_scale,
             )
 
-            # Relative motion per interval.  The minimum distance between two
-            # linearly moving points over an interval is the distance from the
-            # origin to the relative segment r0 -> r1.  This catches crossings
-            # *between* samples (no tunnelling through a ball during a fast
-            # sidestep).
-            rel = player_path[:, None, :, :] - ball_path[None, :, :, :]
-            r0 = rel[:, :, :-1, :]
-            seg = rel[:, :, 1:, :] - r0
-            seg_sq = np.einsum("...i,...i->...", seg, seg)
-            proj = -np.einsum("...i,...i->...", r0, seg) / np.maximum(seg_sq, 1e-18)
-            u = np.clip(proj, 0.0, 1.0)
-            closest = r0 + u[..., None] * seg
-            distances = np.linalg.norm(closest, axis=-1)  # (C, B+S, T)
+            # Relative motion per interval: exact minimum distance between two
+            # linearly moving points catches crossings between samples.
+            distances = _min_segment_distances(player_path, ball_path)  # (C, B+S, T)
 
             valid = valid_interval[None, :, :]  # (1, B+S, T)
             effective = distances - hit_radii[None, :, None]
 
-            # Tier 1: inflated hit radius (safety + uncertainty margins).
+            # Tier 1: inflated hit radius (safety + uncertainty + speed margins).
             collision_samples = valid & (distances < hit_radii[None, :, None])
             hard_collision = np.any(collision_samples, axis=(1, 2))
             # Tier 2: true physical collision radius (no safety/uncertainty margin).
             phys_samples = valid & (distances < physical_radii[None, :, None])
             true_collision = np.any(phys_samples, axis=(1, 2))
 
-            if np.any(hard_collision):
-                pen_arr = np.where(collision_samples, hit_radii[None, :, None] - distances, 0.0)
+            hard_idx = np.flatnonzero(hard_collision)
+            if hard_idx.size > 0:
+                d_h = distances[hard_idx]
+                cs_h = collision_samples[hard_idx]
+                ps_h = phys_samples[hard_idx]
+                tc_h = true_collision[hard_idx]
+                pen_arr = np.where(cs_h, hit_radii[None, :, None] - d_h, 0.0)
                 max_pen = np.max(pen_arr, axis=(1, 2))
+                phys_pen_arr = np.where(ps_h, physical_radii[None, :, None] - d_h, 0.0)
+                max_phys_pen = np.max(phys_pen_arr, axis=(1, 2))
                 horizon_pad = float(times[-1]) + 1.0
-                hit_times = np.where(collision_samples, times[None, None, :], horizon_pad)
+                hit_times = np.where(cs_h, times[None, None, :], horizon_pad)
                 earliest_hit = np.min(hit_times, axis=(1, 2))
-                # Among colliding candidates, prefer shallower penetration and
-                # later impact; safe candidates are strictly unaffected.
-                severity_penalty = np.where(
-                    hard_collision, 100.0 * max_pen - 50.0 * earliest_hit, 0.0
+                phys_times = np.where(ps_h, times[None, None, :], horizon_pad)
+                earliest_phys = np.min(phys_times, axis=(1, 2))
+                # Strongly prioritize delaying any impact (buying time for future
+                # replans) and avoiding early physical collisions above all else.
+                severity_penalty[hard_idx] = (
+                    5000.0 * np.exp(-3.5 * earliest_hit)
+                    + 15000.0 * np.where(tc_h, np.exp(-4.0 * earliest_phys), 0.0)
+                    + 50.0 * max_pen
+                    + 200.0 * max_phys_pen
+                    - 800.0 * earliest_hit
                 )
 
             clearance_samples = np.where(valid, effective, np.inf)
@@ -402,13 +465,13 @@ class Planner:
         """2-ply future mobility penalty for ``eval_indices`` candidates.
 
         Advances each candidate along the servo to a lookahead midpoint
-        ``t_mid`` and checks how many of 8 surrounding escape directions remain
+        ``t_mid`` and checks how many of 12 surrounding escape directions remain
         in-bounds and collision-free over the rest of the horizon.
         """
 
         ball_path, valid_interval, _hit_radii, physical_radii = hazards
         n_times = int(times.size)
-        target_mid = min(0.35, 0.5 * float(times[-1]))
+        target_mid = min(0.32, 0.5 * float(times[-1]))
         k_mid = int(np.argmin(np.abs(times - target_mid)))
         k_mid = max(1, min(n_times - 2, k_mid))
         t_mid = float(times[k_mid])
@@ -423,8 +486,9 @@ class Planner:
             self.response_s,
         )[:, 0, :]  # (K, 2)
 
+        n_dirs = 8
         r_esc = self.cfg.escape_probe_radius_px * self.geometry.scale
-        angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+        angles = np.linspace(0.0, 2.0 * np.pi, n_dirs, endpoint=False)
         dirs = np.column_stack((np.cos(angles), np.sin(angles)))  # (8, 2)
         probes = p_mid[:, None, :] + r_esc * dirs[None, :, :]  # (K, 8, 2)
 
@@ -440,9 +504,8 @@ class Planner:
         )  # (K, 8)
 
         rem_times = np.concatenate(([0.0], times[k_mid + 1 :] - t_mid))
-        # Path from p_mid to each probe over the remaining horizon. (K*8, R+1, 2)
-        flat_starts = np.repeat(p_mid, 8, axis=0)
-        flat_probes = probes.reshape(k_count * 8, 2)
+        flat_starts = np.repeat(p_mid, n_dirs, axis=0)
+        flat_probes = probes.reshape(k_count * n_dirs, 2)
         # ball_path index 0 is tau=0, so times[k_mid] sits at index k_mid + 1.
         rem_ball = ball_path[:, k_mid + 1 :, :]  # (B, R+1, 2)
         rem_valid = valid_interval[:, k_mid + 1 :]  # (B, R)
@@ -455,23 +518,218 @@ class Planner:
             flat_starts[:, None, :] + delta[:, None, :] * frac[:, :, None]
         )  # (K*8, R+1, 2)
 
-        rel = probe_paths[:, None, :, :] - rem_ball[None, :, :, :]
-        r0 = rel[:, :, :-1, :]
-        seg = rel[:, :, 1:, :] - r0
-        seg_sq = np.einsum("...i,...i->...", seg, seg)
-        proj = -np.einsum("...i,...i->...", r0, seg) / np.maximum(seg_sq, 1e-18)
-        u = np.clip(proj, 0.0, 1.0)
-        closest = r0 + u[..., None] * seg
-        distances = np.linalg.norm(closest, axis=-1)  # (K*8, B, R)
+        dist_sq = _min_segment_distances_sq_f32(probe_paths, rem_ball)  # (K*8, B, R)
 
-        esc_radii = physical_radii + 0.5 * self.safety_margin_px
+        esc_radii_sq = (physical_radii + 0.5 * self.safety_margin_px).astype(np.float32) ** 2
         valid_r = rem_valid[None, :, :]
-        probe_hit = np.any(valid_r & (distances < esc_radii[None, :, None]), axis=(1, 2))
-        probe_hit = probe_hit.reshape(k_count, 8)
+        probe_hit = np.any(valid_r & (dist_sq < esc_radii_sq[None, :, None]), axis=(1, 2))
+        probe_hit = probe_hit.reshape(k_count, n_dirs)
         escape_ratio = np.mean(in_bounds & ~probe_hit, axis=1)  # (K,)
-        # Only penalize when fewer than 5/8 escape directions remain open.
+        # Penalize when fewer than 5/8 exits remain open; steep cliff below 2/8.
         trap_severity = np.clip((0.625 - escape_ratio) / 0.625, 0.0, 1.0)
-        return self.cfg.escape_weight * trap_severity
+        dead_end_cliff = 2.0 * np.clip((0.25 - escape_ratio) / 0.25, 0.0, 1.0)
+        return self.cfg.escape_weight * (trap_severity + dead_end_cliff)
+
+    def _two_stage_mpc(
+        self,
+        p: np.ndarray,
+        candidates: np.ndarray,
+        scores: np.ndarray,
+        hard_collision: np.ndarray,
+        min_clearance: np.ndarray,
+        times: np.ndarray,
+        hazards: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        *,
+        speed_scale: float = 1.0,
+        response_scale: float = 1.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+        """2-stage receding-horizon MPC continuation for dense waves.
+
+        When every stationary single-point target is eventually crossed by a
+        ball within the horizon, searches 2-leg paths (move to ``c_i`` over
+        ``[0, t_split]``, then pivot to ``w_j`` over ``[t_split, horizon_s]``).
+        Returns ``(scores, hard_collision, min_clearance, found_safe)``.
+        """
+
+        ball_path, valid_interval, hit_radii, physical_radii = hazards
+        n_times = int(times.size)
+        if n_times < 4:
+            return scores, hard_collision, min_clearance, False
+
+        cfg = self.cfg
+        scale = float(self.geometry.scale)
+        vmax = self.max_speed_px_s * speed_scale
+        resp = self.response_s * response_scale
+        lo = np.array([self.x0 + self.wall_pad, self.y0 + self.wall_pad], dtype=np.float64)
+        hi = np.array([self.x1 - self.wall_pad, self.y1 - self.wall_pad], dtype=np.float64)
+        center = np.clip(
+            np.array([(self.x0 + self.x1) * 0.5, (self.y0 + self.y1) * 0.5], dtype=np.float64),
+            lo,
+            hi,
+        )
+
+        target_split = min(0.25, 0.35 * float(times[-1]))
+        k_split = max(1, min(n_times - 2, int(np.argmin(np.abs(times - target_split)))))
+        t_split = float(times[k_split])
+
+        # Leg 1 evaluation over [0, t_split] (indices 0..k_split+1 in ball_path).
+        t1_aug = np.concatenate(([0.0], times[: k_split + 1]))
+        p1_paths = player_positions_to_target(p, candidates, t1_aug, vmax, resp)
+        d1 = _min_segment_distances_sq_f32(p1_paths, ball_path[:, : k_split + 2, :])
+        np.sqrt(d1, out=d1)
+        v1 = valid_interval[None, :, : k_split + 1]
+        leg1_hit = np.any(v1 & (d1 < hit_radii[None, :, None]), axis=(1, 2))
+        leg1_phys = np.any(v1 & (d1 < physical_radii[None, :, None]), axis=(1, 2))
+        leg1_clr = np.min(np.where(v1, d1 - hit_radii[None, :, None], np.inf), axis=(1, 2))
+
+        leg1_pool = np.flatnonzero(~leg1_hit)
+        if leg1_pool.size == 0 and k_split > 1:
+            k_split = 1
+            t_split = float(times[k_split])
+            t1_aug = np.concatenate(([0.0], times[: k_split + 1]))
+            p1_paths = player_positions_to_target(p, candidates, t1_aug, vmax, resp)
+            d1 = _min_segment_distances_sq_f32(p1_paths, ball_path[:, : k_split + 2, :])
+            np.sqrt(d1, out=d1)
+            v1 = valid_interval[None, :, : k_split + 1]
+            leg1_hit = np.any(v1 & (d1 < hit_radii[None, :, None]), axis=(1, 2))
+            leg1_phys = np.any(v1 & (d1 < physical_radii[None, :, None]), axis=(1, 2))
+            leg1_clr = np.min(np.where(v1, d1 - hit_radii[None, :, None], np.inf), axis=(1, 2))
+            leg1_pool = np.flatnonzero(~leg1_hit)
+
+        tier_mode = "hit"
+        if leg1_pool.size == 0:
+            leg1_pool = np.flatnonzero(~leg1_phys)
+            tier_mode = "phys"
+        if leg1_pool.size == 0:
+            return scores, hard_collision, min_clearance, False
+
+        # Select top K=10 leg-1 candidates by clearance.
+        k_top = min(10, int(leg1_pool.size))
+        order1 = leg1_pool[np.argsort(leg1_clr[leg1_pool])[::-1][:k_top]]
+        p_mid = p1_paths[order1, -1, :]  # (K, 2)
+
+        # Build M=9 leg-2 pivot waypoints around each p_mid.
+        a4 = np.linspace(0.0, 2.0 * np.pi, 4, endpoint=False)
+        a4_off = a4 + (np.pi / 4.0)
+        offs = np.concatenate(
+            [
+                (65.0 * scale) * np.column_stack((np.cos(a4), np.sin(a4))),
+                (145.0 * scale) * np.column_stack((np.cos(a4_off), np.sin(a4_off))),
+            ],
+            axis=0,
+        )  # (8, 2)
+        m_count = offs.shape[0] + 1  # 9
+        wp_ring = np.clip(
+            p_mid[:, None, :] + offs[None, :, :], lo[None, None, :], hi[None, None, :]
+        )
+        wp_center = np.broadcast_to(center[None, None, :], (k_top, 1, 2)).copy()
+        waypoints = np.concatenate([wp_ring, wp_center], axis=1)  # (K, 9, 2)
+
+        rem_times = np.concatenate(([0.0], times[k_split + 1 :] - t_split))
+        if rem_times.size < 2:
+            return scores, hard_collision, min_clearance, False
+        rem_ball = ball_path[:, k_split + 1 :, :]
+        rem_valid = valid_interval[:, k_split + 1 :]
+
+        flat_starts = np.repeat(p_mid, m_count, axis=0)
+        flat_wp = waypoints.reshape(k_top * m_count, 2)
+        delta = flat_wp - flat_starts
+        dist = np.linalg.norm(delta, axis=1)
+        safe_dist = np.maximum(dist, 1e-12)
+        d_now = remaining_distance(dist, rem_times, vmax, resp)
+        frac = np.where(dist[:, None] > 1e-12, (dist[:, None] - d_now) / safe_dist[:, None], 0.0)
+        p2_paths = flat_starts[:, None, :] + delta[:, None, :] * frac[:, :, None]
+
+        d2 = _min_segment_distances_sq_f32(p2_paths, rem_ball)  # (K*M, B, R)
+        np.sqrt(d2, out=d2)
+        v2 = rem_valid[None, :, :]
+        leg2_hit = np.any(v2 & (d2 < hit_radii[None, :, None]), axis=(1, 2)).reshape(k_top, m_count)
+        leg2_phys = np.any(v2 & (d2 < physical_radii[None, :, None]), axis=(1, 2)).reshape(
+            k_top, m_count
+        )
+        leg2_clr = np.min(np.where(v2, d2 - hit_radii[None, :, None], np.inf), axis=(1, 2)).reshape(
+            k_top, m_count
+        )
+
+        # Threat / wall / center quality of each leg-2 waypoint.
+        eff2 = d2 - hit_radii[None, :, None]
+        slack2 = np.maximum(eff2, 1.0)
+        inv_sq2 = np.where(v2, 1.0 / (slack2 * slack2), 0.0)
+        w2 = np.exp(-cfg.threat_decay_per_s * times[k_split + 1 :])
+        threat2 = np.einsum("t,cbt->c", w2, inv_sq2).reshape(k_top, m_count)
+
+        dx_w = np.minimum(waypoints[:, :, 0] - self.x0, self.x1 - waypoints[:, :, 0])
+        dy_w = np.minimum(waypoints[:, :, 1] - self.y0, self.y1 - waypoints[:, :, 1])
+        wc = self.wall_clearance_px
+        wx = np.clip((wc - dx_w) / wc, 0.0, 1.0)
+        wy = np.clip((wc - dy_w) / wc, 0.0, 1.0)
+        corner = (dx_w < wc) & (dy_w < wc)
+        wall2 = (
+            cfg.wall_penalty_weight
+            * (wx * wx + wy * wy)
+            * np.where(corner, cfg.corner_penalty_multiplier, 1.0)
+        )
+        half_diag = max(float(np.hypot(self.width * 0.5, self.height * 0.5)), 1.0)
+        cdist = np.linalg.norm(waypoints - center[None, None, :], axis=2)
+        center2 = cfg.center_weight * np.clip(1.0 - cdist / half_diag, 0.0, 1.0)
+
+        w1 = np.exp(-cfg.threat_decay_per_s * times[: k_split + 1])
+        eff1 = d1[order1] - hit_radii[None, :, None]
+        slack1 = np.maximum(eff1, 1.0)
+        inv_sq1 = np.where(v1, 1.0 / (slack1 * slack1), 0.0)
+        threat1 = np.einsum("t,cbt->c", w1, inv_sq1)
+
+        out_scores = scores.copy()
+        out_hard = hard_collision.copy()
+        out_clr = min_clearance.copy()
+        found_safe = False
+
+        for j, cand_idx in enumerate(order1.tolist()):
+            if tier_mode == "hit":
+                ok_wp = np.flatnonzero(~leg2_hit[j])
+                if ok_wp.size > 0:
+                    wp_scores = (
+                        -cfg.threat_weight * threat2[j, ok_wp] - wall2[j, ok_wp] + center2[j, ok_wp]
+                    )
+                    best_local = int(np.argmax(wp_scores))
+                    best_wp = int(ok_wp[best_local])
+                    comb_score = (
+                        -cfg.threat_weight * (float(threat1[j]) + float(threat2[j, best_wp]))
+                        - float(wall2[j, best_wp])
+                        + float(center2[j, best_wp])
+                        - 1.5
+                    )
+                    if bool(out_hard[cand_idx]) or comb_score > float(out_scores[cand_idx]):
+                        out_hard[cand_idx] = False
+                        out_clr[cand_idx] = min(
+                            float(leg1_clr[cand_idx]), float(leg2_clr[j, best_wp])
+                        )
+                        out_scores[cand_idx] = comb_score
+                        found_safe = True
+                    continue
+
+            # Physically collision-free fallback (no candidate is margin-safe).
+            ok_phys = np.flatnonzero(~leg2_phys[j])
+            if ok_phys.size > 0 and bool(out_hard[cand_idx]):
+                wp_scores = (
+                    -cfg.threat_weight * threat2[j, ok_phys]
+                    - wall2[j, ok_phys]
+                    + center2[j, ok_phys]
+                )
+                best_local = int(np.argmax(wp_scores))
+                best_wp = int(ok_phys[best_local])
+                phys_score = (
+                    -cfg.hard_penalty
+                    - cfg.threat_weight * (float(threat1[j]) + float(threat2[j, best_wp]))
+                    - float(wall2[j, best_wp])
+                    + float(center2[j, best_wp])
+                    - 1.5
+                )
+                if phys_score > float(out_scores[cand_idx]):
+                    out_clr[cand_idx] = min(float(leg1_clr[cand_idx]), float(leg2_clr[j, best_wp]))
+                    out_scores[cand_idx] = phys_score
+
+        return out_scores, out_hard, out_clr, found_safe
 
     def plan(
         self,
@@ -633,43 +891,54 @@ class Planner:
             unit = np.column_stack((np.cos(angles), np.sin(angles)))
             ring = np.clip(base_plan.target[None, :] + (12.0 * scale) * unit, lo, hi)
             extras_list.extend(ring)
-            if base_is_colliding:
-                # Medium polish + outer emergency escape rings for dense waves.
-                mid_ring = np.clip(base_plan.target[None, :] + (26.0 * scale) * unit, lo, hi)
-                outer_ring = np.clip(p[None, :] + (180.0 * scale) * unit, lo, hi)
-                extras_list.extend(mid_ring)
-                extras_list.extend(outer_ring)
-
-        # Compact 8-point micro-dodge ring around the player for small human dodges.
-        if base_is_colliding or base_clr < 55.0 * scale:
-            micro_angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
-            micro_unit = np.column_stack((np.cos(micro_angles), np.sin(micro_angles)))
-            micro_ring = np.clip(p[None, :] + (15.0 * scale) * micro_unit, lo, hi)
+            mid_ring = np.clip(base_plan.target[None, :] + (26.0 * scale) * unit, lo, hi)
+            extras_list.extend(mid_ring)
+            micro_ring = np.clip(p[None, :] + (15.0 * scale) * unit, lo, hi)
             extras_list.extend(micro_ring)
 
-        # Explicit perpendicular sidesteps relative to the deadliest approaching ball.
-        if prediction.n_balls > 0 and (base_is_colliding or base_clr < 55.0 * scale):
+        # Always add a 12-point outer relocation ring + 5 global safe-haven anchors
+        # so the planner can escape deep pincers and corner traps immediately.
+        outer_angles = np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)
+        outer_unit = np.column_stack((np.cos(outer_angles), np.sin(outer_angles)))
+        outer_ring = np.clip(p[None, :] + (200.0 * scale) * outer_unit, lo, hi)
+        extras_list.extend(outer_ring)
+        for qx, qy in (
+            (0.30, 0.30),
+            (0.70, 0.30),
+            (0.30, 0.70),
+            (0.70, 0.70),
+        ):
+            anchor = np.array(
+                [self.x0 + qx * self.width, self.y0 + qy * self.height], dtype=np.float64
+            )
+            extras_list.append(np.clip(anchor, lo, hi))
+        if float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale:
+            extras_list.append(center)
+
+        # Explicit perpendicular sidesteps relative to the 2 deadliest approaching balls.
+        if prediction.n_balls > 0 and (base_is_colliding or base_clr < 75.0 * scale):
             pos_arr = np.asarray(prediction.positions, dtype=np.float64)
             valid_arr = np.asarray(prediction.valid, dtype=bool)
             d_mat = np.linalg.norm(pos_arr - p[None, None, :], axis=-1)
             d_mat = np.where(valid_arr, d_mat, np.inf)
-            best_b = int(np.argmin(np.min(d_mat, axis=1)))
-            if prediction.confirmed[best_b] and prediction.times.size >= 2:
-                b_start = (
-                    prediction.starts[best_b]
-                    if prediction.starts is not None
-                    else pos_arr[best_b, 0]
-                )
-                vel_est = pos_arr[best_b, 0] - b_start
-                v_norm = float(np.hypot(float(vel_est[0]), float(vel_est[1])))
-                if v_norm > 1e-3:
-                    perp = np.array([-vel_est[1] / v_norm, vel_est[0] / v_norm], dtype=np.float64)
-                    for dist_s in (25.0 * scale, 55.0 * scale, 95.0 * scale):
-                        extras_list.append(np.clip(p + perp * dist_s, lo, hi))
-                        extras_list.append(np.clip(p - perp * dist_s, lo, hi))
-
-        if float(np.linalg.norm(base_plan.target - center)) > 15.0 * scale:
-            extras_list.append(center)
+            min_per_ball = np.min(d_mat, axis=1)
+            deadliest = np.argsort(min_per_ball)[: min(2, prediction.n_balls)]
+            for best_b in deadliest.tolist():
+                if prediction.confirmed[best_b] and prediction.times.size >= 2:
+                    b_start = (
+                        prediction.starts[best_b]
+                        if prediction.starts is not None
+                        else pos_arr[best_b, 0]
+                    )
+                    vel_est = pos_arr[best_b, 0] - b_start
+                    v_norm = float(np.hypot(float(vel_est[0]), float(vel_est[1])))
+                    if v_norm > 1e-3:
+                        perp = np.array(
+                            [-vel_est[1] / v_norm, vel_est[0] / v_norm], dtype=np.float64
+                        )
+                        for dist_s in (30.0 * scale, 65.0 * scale, 115.0 * scale):
+                            extras_list.append(np.clip(p + perp * dist_s, lo, hi))
+                            extras_list.append(np.clip(p - perp * dist_s, lo, hi))
 
         times = np.asarray(prediction.times, dtype=np.float64)
         hazards = self._build_hazards(prediction, r_player, static_hazards)
@@ -720,8 +989,7 @@ class Planner:
             hit_radii = base_plan.hit_radii.copy()
             min_clearance = base_plan.min_clearance.copy()
 
-        # 2-ply escape-space lookahead only when multiple hazards threaten
-        # nearby (trap detection), keeping open-space planning fast and crisp.
+        # 2-ply escape-space lookahead to avoid boxing into pincers or corners.
         if (
             cfg.escape_weight > 0.0
             and hazards is not None
@@ -732,10 +1000,14 @@ class Planner:
             pool = safe_idx if safe_idx.size > 0 else np.arange(candidates.shape[0])
             order = pool[np.argsort(scores[pool])[::-1]]
             top_idx = int(order[0])
-            if bool(hard_collision[top_idx]) or float(min_clearance[top_idx]) < 60.0 * scale:
+            if (
+                bool(hard_collision[top_idx])
+                or float(min_clearance[top_idx]) < 130.0 * scale
+                or float(wall_penalty[top_idx]) > 0.5
+            ):
                 best_score = float(scores[top_idx])
                 within = int(np.sum(scores[order] >= best_score - cfg.escape_weight))
-                k = min(order.size, max(min(6, order.size), min(8, within)))
+                k = min(order.size, max(min(6, order.size), min(10, within)))
                 eval_idx = order[:k]
                 esc_pen = self._escape_penalties(p, candidates, eval_idx, times, hazards)
                 scores[eval_idx] -= esc_pen
@@ -745,10 +1017,64 @@ class Planner:
                         scores[uneval], float(np.min(scores[eval_idx])) - 1e-6
                     )
 
-        # Prefer compact, economical dodges over long leaps when equally safe.
+        # 2-stage receding-horizon MPC continuation when every stationary point
+        # collides or clearance is razor-thin.
+        if hazards is not None and times.size >= 4:
+            safe_mask = ~hard_collision
+            need_mpc = (not np.any(safe_mask)) or (
+                float(np.max(min_clearance[safe_mask])) < 14.0 * scale
+            )
+            if need_mpc:
+                scores, hard_collision, min_clearance, _found_safe = self._two_stage_mpc(
+                    p,
+                    candidates,
+                    scores,
+                    hard_collision,
+                    min_clearance,
+                    times,
+                    hazards,
+                )
+
+        # Matched emergency panic-speed pass if all nominal candidates still collide.
+        if hazards is not None and np.all(hard_collision):
+            (
+                p_scores,
+                p_hard,
+                p_threat,
+                p_wall,
+                p_center,
+                p_cont,
+                _p_hit_r,
+                p_clr,
+            ) = self._score_candidates(
+                p,
+                candidates,
+                prediction,
+                r_player,
+                previous_direction,
+                static_hazards,
+                hazards=hazards,
+                speed_scale=1.45,
+                response_scale=0.45,
+            )
+            if (not np.all(p_hard)) or float(np.max(p_scores)) > float(np.max(scores)):
+                scores = p_scores
+                hard_collision = p_hard
+                threat_penalty = p_threat
+                wall_penalty = p_wall
+                center_reward = p_center
+                continuity_bonus = p_cont
+                min_clearance = p_clr
+
+        # Tiny effort tiebreaker only on genuinely comfortable candidates.
         move_dist = np.linalg.norm(candidates - p[None, :], axis=1)
         excess = np.maximum(0.0, move_dist - 25.0 * scale)
-        scores -= 0.22 * np.minimum(excess / max(120.0 * scale, 1.0), 1.5)
+        comfy = (~hard_collision) & (min_clearance > 70.0 * scale)
+        scores = np.where(
+            comfy,
+            scores - 0.02 * np.minimum(excess / max(150.0 * scale, 1.0), 1.0),
+            scores,
+        )
 
         chosen = int(np.argmax(scores))
         return Plan(

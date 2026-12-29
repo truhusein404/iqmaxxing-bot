@@ -244,15 +244,20 @@ def test_humanizer_step_cursor_curves_when_calm_and_snaps_when_urgent() -> None:
     goal = np.array([300.0, 200.0])
     max_lat_calm = 0.0
     max_lat_panic = 0.0
-    for _ in range(40):
+    burst_c = 0.0
+    burst_p = 0.0
+    for step in range(40):
         pos_c = calm.step_cursor(pos_c, goal, 1.0 / 120.0, 650.0, 0.045, urgency=0.0)
         pos_p = panic.step_cursor(pos_p, goal, 1.0 / 120.0, 650.0, 0.045, urgency=1.0)
         max_lat_calm = max(max_lat_calm, abs(float(pos_c[1] - 200.0)))
         max_lat_panic = max(max_lat_panic, abs(float(pos_p[1] - 200.0)))
+        if step == 9:
+            burst_c = float(pos_c[0])
+            burst_p = float(pos_p[0])
 
     assert max_lat_calm > 1.0
     assert max_lat_panic < 1e-6
-    assert pos_p[0] > pos_c[0]
+    assert burst_p > burst_c
 
 
 def test_win32_actuator_move_relative_skips_zero_and_sends_delta() -> None:
@@ -320,3 +325,31 @@ def test_smoothdamp_accel_cap_prevents_teleporting_and_rounds_turns() -> None:
     assert steps[0] < steps.max() * 0.5
     # Verify zero overshoot when arriving along X before the turn.
     assert arr[40, 0] <= 300.0 + 1e-6
+
+
+def test_humanizer_emergency_urgency_eliminates_jitter_and_inertia_lag() -> None:
+    cfg = HumanizeSettings(
+        enabled=True,
+        jitter_px=4.0,
+        speed_variation=0.2,
+        response_variation=0.2,
+        inertia_s=0.05,
+        target_smooth_s=0.05,
+        arc_strength=0.2,
+    )
+    h = Humanizer(cfg, seed=1)
+    h._speed_mult = 0.8
+    h._response_mult = 1.2
+    h._offset[:] = [3.0, -3.0]
+    target = np.array([200.0, 200.0])
+    mt, spd, resp = h.modulate(target, 1000.0, 0.02, 1.0 / 60.0, urgency=0.95)
+    # Zero jitter and never slower than nominal speed/response under danger.
+    np.testing.assert_allclose(mt, target)
+    assert spd >= 1000.0
+    assert resp <= 0.02
+
+    # step_cursor matches damped_step exactly at urgency >= 0.75.
+    cur = np.array([100.0, 200.0])
+    got = h.step_cursor(cur, target, 1.0 / 60.0, spd, resp, urgency=0.95)
+    expected = damped_step(cur, target, 1.0 / 60.0, spd, resp)
+    np.testing.assert_allclose(got, expected)

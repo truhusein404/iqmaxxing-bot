@@ -157,7 +157,7 @@ def _split_merged_component(
     """
 
     dist = cv2.distanceTransform(sub_mask, cv2.DIST_L2, 5)
-    k = max(3, int(round(edge_radius)) | 1)
+    k = max(3, int(round(0.65 * edge_radius)) | 1)
     kernel = np.ones((k, k), dtype=np.uint8)
     dilated = cv2.dilate(dist, kernel)
     peak_mask = ((dist == dilated) & (dist >= 0.45 * edge_radius)).astype(np.uint8)
@@ -180,7 +180,7 @@ def _split_merged_component(
         return None
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    min_sep = 0.9 * edge_radius
+    min_sep = 0.65 * edge_radius
     kept: list[tuple[float, float, float]] = []
     for peak_val, px, py in candidates:
         if all(math.hypot(px - kx, py - ky) >= min_sep for _, kx, ky in kept):
@@ -245,7 +245,7 @@ def extract_blobs(
 
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
     split_area_threshold = (
-        1.75 * math.pi * (float(edge_radius) ** 2)
+        1.28 * math.pi * (float(edge_radius) ** 2)
         if split_merged and edge_radius is not None and edge_radius > 0
         else math.inf
     )
@@ -626,6 +626,7 @@ def extract_frame(
         use_stride = (
             expected_ball_radius >= 18.0
             and not cfg.detect_telegraphs
+            and (hx1 - hx0) * (hy1 - hy0) >= 1_200_000
             and (hx1 - hx0) >= 64
             and (hy1 - hy0) >= 64
         )

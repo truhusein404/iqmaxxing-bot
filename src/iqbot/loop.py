@@ -196,7 +196,11 @@ class BotLoop:
             if self.playfield.is_half
             else None
         )
-        self.tracker = BallTracker(config.tracking, scale=self.geometry.scale)
+        self.tracker = BallTracker(
+            config.tracking,
+            scale=self.geometry.scale,
+            bounce_bounds=self._tracker_bounce_bounds(),
+        )
         self.predictor = BallPredictor(config.prediction)
         self.planner = Planner(
             config.planner,
@@ -248,9 +252,22 @@ class BotLoop:
         self._has_active_hazards = False
 
     # ------------------------------------------------------------------ mode helpers
+    def _tracker_bounce_bounds(
+        self,
+    ) -> tuple[float | None, float | None, float | None, float | None] | None:
+        if self.playfield.is_half:
+            return (None, float(self.playfield.x1), None, None)
+        if self.config.prediction.bounce_mode == "bounce":
+            return (0.0, float(self.width), 0.0, float(self.height))
+        return None
+
     def _reset_runtime_state(self) -> None:
         with self._motion_lock:
-            self.tracker = BallTracker(self.config.tracking, scale=self.geometry.scale)
+            self.tracker = BallTracker(
+                self.config.tracking,
+                scale=self.geometry.scale,
+                bounce_bounds=self._tracker_bounce_bounds(),
+            )
             self.humanizer.reset()
             self._prev_direction = None
             self._prev_target = None
@@ -340,10 +357,11 @@ class BotLoop:
         else:
             chosen = plan.chosen_index
             scale = float(self.geometry.scale)
-            min_clr = float(plan.min_clearance[chosen])
-            hi = 75.0 * scale
-            lo = 25.0 * scale
-            if bool(plan.hard_collision[chosen]) or min_clr <= lo:
+            min_clr = min(float(plan.min_clearance[chosen]), float(plan.min_clearance[0]))
+            in_danger = bool(plan.hard_collision[chosen]) or bool(plan.hard_collision[0])
+            hi = 95.0 * scale
+            lo = 35.0 * scale
+            if in_danger or min_clr <= lo:
                 raw = 1.0
             elif min_clr >= hi:
                 raw = 0.0
@@ -485,13 +503,11 @@ class BotLoop:
 
         # 3) Constant-velocity look-ahead (with missed-frame occlusion & auto lead).
         t = time.perf_counter()
-        auto_lead_s = (
-            min(
-                0.010,
-                (float(capture_ms) + timings["vision_ms"] + timings["tracking_ms"]) / 1000.0,
-            )
-            + self.config.prediction.latency_lead_s
-        )
+        pipeline_s = (float(capture_ms) + timings["vision_ms"] + timings["tracking_ms"]) / 1000.0
+        if self._pacer_running:
+            auto_lead_s = min(0.025, 0.012 + pipeline_s) + self.config.prediction.latency_lead_s
+        else:
+            auto_lead_s = min(0.015, pipeline_s) + self.config.prediction.latency_lead_s
         prediction = self.predictor.predict(
             tracks,
             self.width,
@@ -605,24 +621,33 @@ class BotLoop:
         # Never let anti-aliasing / partial white-threshold area shrink the
         # player's hit radius below the geometry-derived reference.
         eff_player_radius = max(player_radius, self.geometry.player_radius)
+        plan_player_pos = player_pos
+        if (
+            self._pacer_running
+            and not self._custom_sensitivity
+            and self._unresponsive_frames == 0
+            and not player_fallback
+            and float(np.linalg.norm(current_local - player_pos)) <= 45.0 * scale
+        ):
+            plan_player_pos = current_local
         # If we have already arrived within a couple pixels of the previous
         # target, ignore the stale heading so continuity_bonus cannot slingshot
         # the player past the destination it just reached.
         eff_prev_dir = self._prev_direction
         if (
             self._prev_target is not None
-            and float(np.linalg.norm(self._prev_target - player_pos)) <= 2.5
+            and float(np.linalg.norm(self._prev_target - plan_player_pos)) <= 2.5
         ):
             eff_prev_dir = None
         base_plan = self.planner.plan(
-            player_pos,
+            plan_player_pos,
             prediction,
             player_radius=eff_player_radius,
             previous_direction=eff_prev_dir,
             static_hazards=static_hazards,
         )
         plan = self.planner.refine_plan(
-            player_pos,
+            plan_player_pos,
             prediction,
             base_plan,
             player_radius=eff_player_radius,
@@ -636,7 +661,7 @@ class BotLoop:
         # Clear direction once arrived so continuity_bonus never slingshots the
         # player past the exact target it just reached.
         self._prev_target = plan.target.copy()
-        plan_vec = plan.target - player_pos
+        plan_vec = plan.target - plan_player_pos
         plan_norm = float(np.linalg.norm(plan_vec))
         if plan_norm > 1.0:
             self._prev_direction = plan_vec / plan_norm

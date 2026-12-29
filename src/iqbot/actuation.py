@@ -371,7 +371,7 @@ class Humanizer:
             return tgt + self._offset, float(speed), float(response)
 
         u = float(min(max(urgency, 0.0), 1.0))
-        jitter_scale = 1.0 - 0.85 * u
+        jitter_scale = 0.0 if u >= 0.70 else (1.0 - u / 0.70)
         if u <= 0.5:
             t = u * 2.0
             speed_scale = cfg.calm_speed_scale + (1.0 - cfg.calm_speed_scale) * t
@@ -381,8 +381,10 @@ class Humanizer:
             speed_scale = 1.0 + (cfg.panic_speed_scale - 1.0) * t
             resp_scale = 1.0 + (cfg.panic_response_scale - 1.0) * t
 
-        speed = base_speed * self._speed_mult * speed_scale
-        response = base_response * self._response_mult * resp_scale
+        eff_speed_mult = max(1.0, self._speed_mult) if u >= 0.65 else self._speed_mult
+        eff_resp_mult = min(1.0, self._response_mult) if u >= 0.65 else self._response_mult
+        speed = base_speed * eff_speed_mult * speed_scale
+        response = base_response * eff_resp_mult * resp_scale
         return tgt + self._offset * jitter_scale, float(speed), float(response)
 
     def step_cursor(
@@ -413,6 +415,13 @@ class Humanizer:
 
         u = float(min(max(urgency, 0.0), 1.0))
         clamped_dt = min(dt, 0.1)
+
+        # Emergency reflex mode: zero target smoothing and zero inertia lag.
+        if u >= 0.75:
+            self._filtered_target = tgt.copy()
+            next_pos = damped_step(cur, tgt, clamped_dt, max_speed_px_s, response_s)
+            self._velocity = (next_pos - cur) / max(clamped_dt, 1e-4)
+            return next_pos
 
         # Smoothly ease arc curvature bias when a refresh updated _arc_target.
         if self._arc_target != 0.0:
@@ -452,9 +461,12 @@ class Humanizer:
             v_mag *= 1.0 - calm_blend * (1.0 - settle)
 
         dir_u = delta / dist
-        if dist > 18.0 and self.cfg.arc_strength > 0.0 and u < 0.85:
+        if dist > 18.0 and self.cfg.arc_strength > 0.0 and u < 0.45:
             arc = (
-                self._arc_bias * self.cfg.arc_strength * (1.0 - u) * min(1.0, (dist - 18.0) / 80.0)
+                self._arc_bias
+                * self.cfg.arc_strength
+                * (1.0 - u / 0.45)
+                * min(1.0, (dist - 18.0) / 80.0)
             )
             perp = np.array([-dir_u[1], dir_u[0]], dtype=np.float64)
             dir_u = dir_u + perp * arc

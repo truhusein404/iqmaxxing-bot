@@ -217,7 +217,7 @@ def test_missing_white_dot_uses_last_cursor_position_fallback() -> None:
         int(round(LEFT + expected_local[0])),
         int(round(TOP + expected_local[1])),
     )
-    assert cfg.actuation.max_speed_px_s == 650.0
+    assert cfg.actuation.max_speed_px_s == 1500.0
     assert loop.stats.fallback_frames == 1
     assert loop.stats.frames == 1
 
@@ -773,3 +773,58 @@ def test_dense_hard_mode_wave_survives_with_smooth_motion() -> None:
     assert physical_hits == 0
     # Smooth capped step sizes (never teleporting across the screen).
     assert max(step_sizes) < 20.0
+
+
+def test_ranked_right_half_dense_wave_zero_deaths() -> None:
+    cal = make_calibration()
+    act = FakeActuator((LEFT + 495, TOP + 270))
+    cfg = make_half_cfg("right_half", humanize=True)
+    loop = BotLoop(None, act, cfg, cal, kill_switch=lambda: False, humanizer_seed=999)
+    dt = 1.0 / 120.0
+
+    # Dense ranked right-half wave with wall bounces and giant balls.
+    balls_spec = [
+        [340.0, 120.0, 420.0, 210.0, 12.0],
+        [350.0, 270.0, 520.0, 10.0, 12.0],
+        [345.0, 410.0, 460.0, -240.0, 20.0],
+        [495.0, 30.0, -40.0, 510.0, 12.0],
+        [520.0, 510.0, -60.0, -490.0, 12.0],
+        [630.0, 200.0, -390.0, 220.0, 12.0],
+        [610.0, 370.0, -410.0, -180.0, 20.0],
+        [430.0, 40.0, 210.0, 460.0, 12.0],
+        [450.0, 500.0, 180.0, -470.0, 12.0],
+        [380.0, 200.0, 360.0, 150.0, 12.0],
+        [580.0, 110.0, -280.0, 380.0, 12.0],
+        [560.0, 440.0, -250.0, -360.0, 12.0],
+        [310.0, 250.0, 490.0, 60.0, 12.0],
+        [300.0, 310.0, 470.0, -80.0, 12.0],
+    ]
+    physical_hits = 0
+    prev_frame: CapturedFrame | None = None
+    for i in range(150):
+        t = i * dt
+        px = float(np.clip(act.pos[0] - LEFT, 336.0, 654.0))
+        py = float(np.clip(act.pos[1] - TOP, 0.0, HEIGHT - 1.0))
+        ball_xy = []
+        for b in balls_spec:
+            b[0] += b[2] * dt
+            b[1] += b[3] * dt
+            r = b[4]
+            if b[0] > WIDTH - r and b[2] > 0.0:
+                b[0] = 2.0 * (WIDTH - r) - b[0]
+                b[2] = -b[2]
+            if 278.0 <= b[0] <= WIDTH + 52.0 and -52.0 <= b[1] <= HEIGHT + 52.0:
+                ball_xy.append((b[0], b[1], r))
+                if i >= 2 and np.hypot(px - b[0], py - b[1]) < 6.0 + r:
+                    physical_hits += 1
+        frame = np.full((HEIGHT, WIDTH, 3), BG_BGR, dtype=np.uint8)
+        for bx, by, br in ball_xy:
+            cv2.circle(frame, (int(round(bx)), int(round(by))), int(round(br)), RED_BGR, -1)
+        cv2.circle(frame, (int(round(px)), int(round(py))), 6, (255, 255, 255), -1)
+        cur_frame = CapturedFrame(frame=frame, timestamp=4.0 + t)
+        # 1-frame capture latency.
+        if prev_frame is not None:
+            loop.step(prev_frame)
+        prev_frame = cur_frame
+
+    assert physical_hits == 0

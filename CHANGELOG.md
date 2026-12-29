@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.7.0 - 2026-12-29
+
+### Added
+- **2-stage receding-horizon MPC continuation (`Planner._two_stage_mpc`)**: When every single stationary candidate is crossed within the 0.85 s horizon (or clearance is razor-thin), searches 2-leg pivot paths (`t_split` → leg-2 waypoints around the mid-point) to thread dense multi-ball waves instead of accepting a collision.
+- **Speed-proportional latency safety margin**: Dynamically inflates `hit_radii` by `0.018 * speed` for fast-moving balls (keeping stationary and physical radii exact).
+- **Wall-aware elastic bounce tracking (`BallTracker(..., bounce_bounds=...)`)**: Detects mid-frame reversals near reflective arena walls (right edge in Ranked 1v1 half-field, all four edges in BANDE) and flips velocity elastically on the very first frame.
+- **Global safe-haven anchors & dual-threat perpendicular sidesteps**: `Planner.refine_plan` now always evaluates a 12-point outer relocation ring (`200 * scale`), 5 interior safe-haven anchors (center + 4 inner quadrants), and perpendicular sidesteps against the 2 deadliest approaching balls.
+- **Emergency reflex zero-lag actuation**: At high urgency (`>= 0.70–0.75`), `Humanizer` drops jitter to exact `0`, prevents random variation from slowing speed/response, straightens wrist arcs earlier, and bypasses target smoothing & inertia for exact `damped_step` snaps.
+- **Live stress-test regression coverage**: Added tests for 2-stage MPC, time-of-impact-dominant collision tie-breaking, speed-proportional margins, crossing-ball velocity protection, wall-aware bounce snaps, edge-spawn re-seeding, isolated radius-jump recovery, emergency zero-lag actuation, and dense Ranked 1v1 (`right_half`) survival with 1-frame capture latency.
+
+### Changed
+- **Bulletproof crossing & overlap tracking (`tracking.py`, `vision.py`)**:
+  - Lowered `split_area_threshold` (`1.75` → `1.28`) and tightened distance-transform peak separation (`0.9` → `0.65`) so overlapping balls split earlier.
+  - Restricted the 2x-stride vision fast path to very large ROIs (`>= 1.2M px`) for full sub-pixel accuracy on 1080p/1440p arenas and half-field crops.
+  - Increased Hungarian radius tie-breaker weight (`0.35` → `1.2`), added physical speed clamping (`1800 * scale`), crowded-scene EMA dampening, outlier dampening, brief merged-blob freeze (max 2 frames), and immediate re-seed for isolated radius jumps and newly interior edge-spawned balls.
+- **Time-of-impact-dominant collision severity**: Strongly prefers delaying impacts and avoiding imminent physical collisions over smaller imminent grazes.
+- **Stronger, earlier trap avoidance**: 2-ply lookahead now triggers earlier (`< 130 * scale` clearance or wall proximity) with a steep dead-end cliff below `2/8` open exits (`escape_weight = 12.0`, `escape_probe_radius_px = 48.0`).
+- **Faster vectorized planner (`planner.py`)**: Replaced 4-D `np.einsum`/`linalg.norm` distance math with contiguous split-coordinate arithmetic, selective `hard_idx` severity evaluation, and `float32` squared-distance pruning for 2-ply escape & 2-stage MPC checks (~2x faster with 25 balls at ~4.3 ms average `plan+refine`).
+- **Unrestricted reflex servo defaults (`config.py`, `config.toml`)**:
+  - `max_speed_px_s`: `650.0` → `1500.0` | `response_s`: `0.045` → `0.016`
+  - `uncertain_margin_px`: `14.0` → `20.0`
+  - `wall_penalty_weight`: `8.0` → `11.0` | `target_hysteresis`: `0.04` → `0.03` | `escape_weight`: `0.7` → `12.0` | `escape_probe_radius_px`: `38.0` → `48.0` | `refine_tight_clearance_px`: `28.0` → `38.0`
+  - `jitter_px`: `1.25` → `0.8` | `speed_variation`: `0.06` → `0.04` | `response_variation`: `0.10` → `0.05` | `inertia_s`: `0.018` → `0.008` | `arc_strength`: `0.04` → `0.025` | `calm_speed_scale`: `0.90` → `0.95` | `panic_response_scale`: `0.62` → `0.45` | `target_smooth_s`: `0.018` → `0.008`
+- **Loop urgency & latency compensation (`loop.py`)**: `_compute_urgency` now checks both the chosen target and stay-candidate danger (`min_clearance[0]` / `hard_collision[0]`); `auto_lead_s` accounts for pacer compositor latency (capped at 25 ms with pacer / 15 ms without) and live cursor syncs the planner start position during pacer runs.
+
+### Verified
+- End-to-end 1-frame-latency Monte Carlo survival (12 trials × 5 s each):
+  - Ranked `right_half` (16 balls, 300–620 px/s): **12/12 (100.0%)**
+  - Solo `full` BANDE bounce (20 balls, 320–680 px/s): **12/12 (100.0%)**
+  - Solo `full` despawn (24 balls, 320–680 px/s): **11/12 (91.7%)**
+  - Extreme Ranked `right_half` (24 balls, 350–700 px/s): **9/12 (75.0%)**
+
 ## 0.6.1 - 2026-12-26
 
 ### Changed

@@ -330,7 +330,7 @@ def test_planner_uses_servo_response_time_on_first_interval() -> None:
         wall_penalty_weight=0.0,
         continuity_weight=0.0,
     )
-    planner = Planner(cfg, g)  # default 650 px/s, response 0.045 s
+    planner = Planner(cfg, g, actuation=ActuationSettings(max_speed_px_s=650.0, response_s=0.045))
     times = np.array([0.05])
     # Ball sitting on the candidate at (430,270); player starts at (330,270).
     # Within 0.05 s the servo can cover at most 650*0.05 = 32.5 px, so the
@@ -799,10 +799,106 @@ def test_refine_plan_adds_outer_emergency_ring_when_all_inner_collide() -> None:
     base = planner.plan(player, pred)
     assert base.hard_collision.all()
     refined = planner.refine_plan(player, pred, base)
-    # 17 base + 8 tight polish + 8 outer emergency (180 px) + 0 center (already near center)
-    assert refined.candidates.shape[0] > base.candidates.shape[0] + 8
+    # 17 base + 8 tight polish + 8 mid + 8 micro + 12 outer emergency (200 px) + anchors
+    assert refined.candidates.shape[0] > base.candidates.shape[0] + 12
     max_dist = float(np.max(np.linalg.norm(refined.candidates - player, axis=1)))
-    assert max_dist == pytest.approx(180.0, abs=1.0)
+    assert max_dist == pytest.approx(200.0, abs=1.0)
+
+
+def test_speed_proportional_hit_margin_inflates_fast_balls_only() -> None:
+    g = geometry()
+    planner = Planner(PlanningSettings(safety_margin_px=10.0), g)
+    stationary = track(400.0, 270.0, vx=0.0, vy=0.0, track_id=1)
+    fast = track(400.0, 120.0, vx=500.0, vy=0.0, track_id=2)
+    pred = predict([stationary, fast], horizon=0.1, step=0.05)
+    plan = planner.plan(np.array([330.0, 270.0]), pred)
+    assert plan.hit_radii[0] == pytest.approx(6.0 + 12.0 + 10.0)
+    assert plan.hit_radii[1] == pytest.approx(6.0 + 12.0 + 10.0 + 0.018 * 500.0)
+
+
+def test_severity_penalty_prefers_far_future_collision_over_imminent_graze() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(40.0,),
+        ring_angles=(4,),
+        safety_margin_px=10.0,
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+        threat_weight=0.0,
+    )
+    planner = Planner(cfg, g, actuation=ActuationSettings(max_speed_px_s=1e9, response_s=0.0))
+    player = np.array([330.0, 270.0])
+    times = np.array([0.05, 0.35, 0.70])
+    # Both stay and right suffer margin grazes (physical radius=18, hit radius=28):
+    # Ball A grazes stay candidate at t=0.05s (dist=24 -> 4px pen) after passing
+    # vertically from far away so right escapes it at tau=0.
+    # Ball B grazes right candidate (370,270) at t=0.70s (dist=20 -> 8px pen).
+    # Time-of-impact-dominant severity must strongly prefer the later graze.
+    positions = np.array(
+        [
+            [[330.0, 294.0], [100.0, 100.0], [100.0, 100.0]],
+            [[600.0, 600.0], [600.0, 600.0], [370.0, 290.0]],
+        ]
+    )
+    # Also block left/up/down immediately at t=0.05 so only stay vs right compete.
+    block = np.array(
+        [
+            [[290.0, 270.0], [100.0, 100.0], [100.0, 100.0]],
+            [[330.0, 310.0], [100.0, 100.0], [100.0, 100.0]],
+            [[330.0, 230.0], [100.0, 100.0], [100.0, 100.0]],
+        ]
+    )
+    all_pos = np.concatenate([positions, block], axis=0)
+    starts = np.array(
+        [
+            [330.0, 400.0],
+            [600.0, 600.0],
+            [290.0, 270.0],
+            [330.0, 310.0],
+            [330.0, 230.0],
+        ]
+    )
+    pred = Prediction(
+        times=times,
+        positions=all_pos,
+        valid=np.ones((all_pos.shape[0], 3), dtype=bool),
+        radii=np.full((all_pos.shape[0],), 12.0),
+        confirmed=np.ones((all_pos.shape[0],), dtype=bool),
+        track_ids=np.arange(1, all_pos.shape[0] + 1),
+        starts=starts,
+    )
+    plan = planner.plan(player, pred)
+    right_idx = int(np.argmin(np.linalg.norm(plan.candidates - [370.0, 270.0], axis=1)))
+    assert plan.hard_collision.all()
+    assert plan.scores[right_idx] > plan.scores[0] + 500.0
+
+
+def test_refine_plan_two_stage_mpc_escapes_when_all_single_stage_collide() -> None:
+    g = geometry()
+    cfg = PlanningSettings(
+        ring_radii=(40.0, 80.0),
+        ring_angles=(8, 8),
+        safety_margin_px=8.0,
+        center_weight=0.0,
+        wall_penalty_weight=0.0,
+        continuity_weight=0.0,
+        escape_weight=0.0,
+    )
+    planner = Planner(cfg, g, actuation=ActuationSettings(max_speed_px_s=1500.0, response_s=0.01))
+    player = np.array([330.0, 270.0])
+    ball_tracks: list[Track] = []
+    tid = 1
+    for x in range(60, 620, 48):
+        ball_tracks.append(track(float(x), 60.0, vx=0.0, vy=650.0, track_id=tid))
+        tid += 1
+    pred = BallPredictor(PredictionSettings(horizon_s=0.60, step_s=0.05)).predict(
+        ball_tracks, 660.0, 540.0, 12.0
+    )
+    base = planner.plan(player, pred)
+    refined = planner.refine_plan(player, pred, base)
+    assert refined.candidates.shape[0] > base.candidates.shape[0]
+    assert np.isfinite(refined.score)
 
 
 def test_refine_plan_perpendicular_sidestep_dodges_diagonal_missile() -> None:

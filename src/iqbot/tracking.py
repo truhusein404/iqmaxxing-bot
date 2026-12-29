@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -51,6 +52,7 @@ class Track:
     misses: int = 0
     age: int = 1
     last_edge: bool = False
+    merged_frames: int = 0
 
     @property
     def position(self) -> np.ndarray:
@@ -62,9 +64,16 @@ class Track:
 
 
 class BallTracker:
-    def __init__(self, cfg: TrackingSettings, *, scale: float = 1.0) -> None:
+    def __init__(
+        self,
+        cfg: TrackingSettings,
+        *,
+        scale: float = 1.0,
+        bounce_bounds: tuple[float | None, float | None, float | None, float | None] | None = None,
+    ) -> None:
         self.cfg = cfg
         self._scale = max(0.25, float(scale))
+        self._bounce_bounds = bounce_bounds
         self._tracks: list[Track] = []
         self._next_id = 1
         self._last_update_time: float | None = None
@@ -133,7 +142,7 @@ class BallTracker:
                 dtype=np.float64,
             )
             big = 1e9
-            cost = dist + 0.35 * np.abs(old_r[:, None] - new_r[None, :])
+            cost = dist + 1.2 * np.abs(old_r[:, None] - new_r[None, :])
             gated_cost = np.where(dist <= gates[:, None], cost, big)
             if _linear_sum_assignment is not None:
                 rows, cols = _linear_sum_assignment(gated_cost)
@@ -154,41 +163,159 @@ class BallTracker:
                     elapsed = max(effective_dt, 1e-4)
                 raw_vx = (det.cx - track.x) / elapsed
                 raw_vy = (det.cy - track.y) / elapsed
-                if not track.confirmed:
-                    # Second observation: this raw difference is the first
-                    # usable velocity estimate, so seed the EMA with it.
-                    track.vx = raw_vx
-                    track.vy = raw_vy
-                    track.confirmed = True
+                max_speed = 1800.0 * self._scale
+                raw_speed = math.hypot(raw_vx, raw_vy)
+                speed_clamped = raw_speed > max_speed
+                if speed_clamped and raw_speed > 1e-9:
+                    clamp_scale = max_speed / raw_speed
+                    raw_vx *= clamp_scale
+                    raw_vy *= clamp_scale
+
+                was_edge = track.last_edge
+                near_other_track = False
+                for r2 in range(n_old):
+                    if r2 == row:
+                        continue
+                    if math.hypot(
+                        pred_xy[row, 0] - pred_xy[r2, 0],
+                        pred_xy[row, 1] - pred_xy[r2, 1],
+                    ) < 2.8 * (track.radius + old_tracks[r2].radius):
+                        near_other_track = True
+                        break
+                near_other_det = False
+                for c2 in range(n_new):
+                    if c2 == col:
+                        continue
+                    if math.hypot(
+                        new_xy[col, 0] - new_xy[c2, 0],
+                        new_xy[col, 1] - new_xy[c2, 1],
+                    ) < 2.6 * (det.radius + detections[c2].radius):
+                        near_other_det = True
+                        break
+
+                radius_jump = track.confirmed and det.radius > 1.32 * track.radius
+                merged_blob = radius_jump and near_other_track and track.merged_frames < 2
+                crowded = merged_blob or near_other_track or near_other_det
+
+                if merged_blob:
+                    # Brief unsplit overlapping blob: hold velocity and radius frozen.
+                    track.merged_frames += 1
                 else:
-                    a = cfg.velocity_ema_alpha
-                    # Time-normalized EMA so smoothing is consistent across FPS;
-                    # equals cfg.velocity_ema_alpha exactly at 60 FPS (elapsed=1/60).
-                    alpha_eff = 1.0 if a >= 1.0 else 1.0 - (1.0 - a) ** (elapsed * 60.0)
-                    snap = cfg.bounce_snap_speed_px_s * self._scale
-                    can_snap = snap > 0.0 and elapsed >= 0.008
-                    if (
-                        can_snap
-                        and raw_vx * track.vx < 0.0
-                        and abs(raw_vx) >= snap
-                        and abs(track.vx) >= snap
-                        and 0.45 <= abs(raw_vx) / abs(track.vx) <= 2.2
-                    ):
+                    track.merged_frames = 0
+                    if radius_jump and not near_other_track:
+                        # Isolated giant-ball swap or real radius change: re-seed cleanly.
+                        track.radius = det.radius
                         track.vx = raw_vx
-                    else:
-                        track.vx = alpha_eff * raw_vx + (1.0 - alpha_eff) * track.vx
-                    if (
-                        can_snap
-                        and raw_vy * track.vy < 0.0
-                        and abs(raw_vy) >= snap
-                        and abs(track.vy) >= snap
-                        and 0.45 <= abs(raw_vy) / abs(track.vy) <= 2.2
-                    ):
+                        track.vy = raw_vy
+                    elif not track.confirmed:
+                        # Second observation: this raw difference is the first
+                        # usable velocity estimate, so seed the EMA with it.
+                        track.vx = raw_vx
+                        track.vy = raw_vy
+                        track.confirmed = True
+                    elif was_edge and not det.touches_edge and not crowded and elapsed >= 0.008:
+                        # Shed clipped-crescent velocity bias on first full interior frame.
+                        track.vx = raw_vx
                         track.vy = raw_vy
                     else:
-                        track.vy = alpha_eff * raw_vy + (1.0 - alpha_eff) * track.vy
-                ar = cfg.radius_ema_alpha
-                track.radius = ar * det.radius + (1.0 - ar) * track.radius
+                        a = cfg.velocity_ema_alpha
+                        # Time-normalized EMA so smoothing is consistent across FPS;
+                        # equals cfg.velocity_ema_alpha exactly at 60 FPS (elapsed=1/60).
+                        alpha_eff = 1.0 if a >= 1.0 else 1.0 - (1.0 - a) ** (elapsed * 60.0)
+                        snap = cfg.bounce_snap_speed_px_s * self._scale
+                        can_snap = (
+                            snap > 0.0 and elapsed >= 0.008 and not crowded and not speed_clamped
+                        )
+
+                        snapped_x = False
+                        snapped_y = False
+                        if self._bounce_bounds is not None and not crowded and elapsed >= 0.008:
+                            bx_lo, bx_hi, by_lo, by_hi = self._bounce_bounds
+                            prox = 2.5 * max(track.radius, det.radius)
+                            if (
+                                bx_hi is not None
+                                and max(track.x, det.cx) >= bx_hi - prox
+                                and track.vx > 0.0
+                                and raw_vx < 0.0
+                            ):
+                                if 0.7 * abs(track.vx) <= abs(raw_vx) <= 1.6 * abs(track.vx):
+                                    track.vx = raw_vx
+                                else:
+                                    track.vx = -abs(track.vx)
+                                snapped_x = True
+                            elif (
+                                bx_lo is not None
+                                and min(track.x, det.cx) <= bx_lo + prox
+                                and track.vx < 0.0
+                                and raw_vx > 0.0
+                            ):
+                                if 0.7 * abs(track.vx) <= abs(raw_vx) <= 1.6 * abs(track.vx):
+                                    track.vx = raw_vx
+                                else:
+                                    track.vx = abs(track.vx)
+                                snapped_x = True
+
+                            if (
+                                by_hi is not None
+                                and max(track.y, det.cy) >= by_hi - prox
+                                and track.vy > 0.0
+                                and raw_vy < 0.0
+                            ):
+                                if 0.7 * abs(track.vy) <= abs(raw_vy) <= 1.6 * abs(track.vy):
+                                    track.vy = raw_vy
+                                else:
+                                    track.vy = -abs(track.vy)
+                                snapped_y = True
+                            elif (
+                                by_lo is not None
+                                and min(track.y, det.cy) <= by_lo + prox
+                                and track.vy < 0.0
+                                and raw_vy > 0.0
+                            ):
+                                if 0.7 * abs(track.vy) <= abs(raw_vy) <= 1.6 * abs(track.vy):
+                                    track.vy = raw_vy
+                                else:
+                                    track.vy = abs(track.vy)
+                                snapped_y = True
+
+                        if not snapped_x and (
+                            can_snap
+                            and raw_vx * track.vx < 0.0
+                            and abs(raw_vx) >= snap
+                            and abs(track.vx) >= snap
+                            and 0.45 <= abs(raw_vx) / abs(track.vx) <= 2.2
+                        ):
+                            track.vx = raw_vx
+                            snapped_x = True
+                        if not snapped_y and (
+                            can_snap
+                            and raw_vy * track.vy < 0.0
+                            and abs(raw_vy) >= snap
+                            and abs(track.vy) >= snap
+                            and 0.45 <= abs(raw_vy) / abs(track.vy) <= 2.2
+                        ):
+                            track.vy = raw_vy
+                            snapped_y = True
+
+                        if not snapped_x or not snapped_y:
+                            dv = math.hypot(raw_vx - track.vx, raw_vy - track.vy)
+                            eff_a = alpha_eff
+                            if crowded:
+                                eff_a = 0.20 * alpha_eff
+                            elif (
+                                track.hits >= 3
+                                and not (snapped_x or snapped_y)
+                                and dv > 950.0 * self._scale
+                            ):
+                                eff_a = 0.15 * alpha_eff
+                            if not snapped_x:
+                                track.vx = eff_a * raw_vx + (1.0 - eff_a) * track.vx
+                            if not snapped_y:
+                                track.vy = eff_a * raw_vy + (1.0 - eff_a) * track.vy
+
+                    if not (radius_jump and not near_other_track):
+                        ar = cfg.radius_ema_alpha
+                        track.radius = ar * det.radius + (1.0 - ar) * track.radius
                 track.x = det.cx
                 track.y = det.cy
                 track.last_time = timestamp

@@ -75,7 +75,7 @@ class TrackingSettings:
     velocity_ema_alpha: float = 0.4
     radius_ema_alpha: float = 0.35
     reset_gap_s: float = 0.15
-    uncertain_margin_px: float = 14.0
+    uncertain_margin_px: float = 20.0
     bounce_snap_speed_px_s: float = 220.0
 
 
@@ -112,14 +112,14 @@ class PlanningSettings:
     threat_weight: float = 40.0
     threat_decay_per_s: float = 2.0
     wall_clearance_px: float = 78.0
-    wall_penalty_weight: float = 8.0
+    wall_penalty_weight: float = 11.0
     corner_penalty_multiplier: float = 2.0
     center_weight: float = 0.6
     continuity_weight: float = 0.25
-    target_hysteresis: float = 0.04
-    escape_weight: float = 0.7
-    escape_probe_radius_px: float = 38.0
-    refine_tight_clearance_px: float = 28.0
+    target_hysteresis: float = 0.03
+    escape_weight: float = 12.0
+    escape_probe_radius_px: float = 48.0
+    refine_tight_clearance_px: float = 38.0
 
 
 @dataclass
@@ -132,8 +132,8 @@ class ActuationSettings:
     """
 
     mode: str = "absolute"  # "absolute" (recommended) or "relative"
-    max_speed_px_s: float = 650.0
-    response_s: float = 0.045
+    max_speed_px_s: float = 1500.0
+    response_s: float = 0.016
     in_game_sensitivity: float = 1.0
     smooth_hz: int = 240
 
@@ -141,18 +141,18 @@ class ActuationSettings:
 @dataclass
 class HumanizeSettings:
     enabled: bool = True
-    jitter_px: float = 1.25
+    jitter_px: float = 0.8
     jitter_correlation_s: float = 0.18
-    speed_variation: float = 0.06
-    response_variation: float = 0.10
+    speed_variation: float = 0.04
+    response_variation: float = 0.05
     update_s: float = 0.25
-    inertia_s: float = 0.018
-    arc_strength: float = 0.04
-    calm_speed_scale: float = 0.90
+    inertia_s: float = 0.008
+    arc_strength: float = 0.025
+    calm_speed_scale: float = 0.95
     panic_speed_scale: float = 1.45
-    panic_response_scale: float = 0.62
+    panic_response_scale: float = 0.45
     idle_settle_px: float = 3.0
-    target_smooth_s: float = 0.018
+    target_smooth_s: float = 0.008
 
 
 @dataclass

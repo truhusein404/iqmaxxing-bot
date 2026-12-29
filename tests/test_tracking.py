@@ -250,6 +250,52 @@ def test_bounce_snap_ignores_jitter_and_speed_spikes_and_scales_gates() -> None:
     assert scaled._gate_for_dt(1.0 / 1000.0) == pytest.approx(40.0)
 
 
+def test_crossing_balls_do_not_corrupt_velocity_or_trigger_bounce_snap() -> None:
+    tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=220.0))
+    tracker.update([blob(200, 200), blob(240, 200)], 1.0)
+    tracker.update([blob(208, 200), blob(232, 200)], 1.0 + DT60)  # +480 and -480 px/s
+    # Sudden large opposite spike while crowded must be dampened, not snapped.
+    tracks = tracker.update([blob(198, 200), blob(242, 200)], 1.0 + 2 * DT60)
+    by_id = {t.track_id: t for t in tracks}
+    assert by_id[1].vx > 0.0
+    assert by_id[2].vx < 0.0
+
+
+def test_wall_bounce_bounds_snaps_mid_frame_reversal_elastically() -> None:
+    tracker = BallTracker(
+        TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=220.0),
+        bounce_bounds=(None, 660.0, None, None),
+    )
+    tracker.update([blob(635, 200)], 1.0)
+    tracker.update([blob(645, 200)], 1.0 + DT60)  # +600 px/s approaching right wall
+    # Mid-frame bounce returns small negative raw_vx (-60 px/s) that misses
+    # the unassisted bounce_snap threshold; wall-aware snap flips elastically.
+    tracks = tracker.update([blob(644, 200)], 1.0 + 2 * DT60)
+    assert tracks[0].vx == pytest.approx(-600.0)
+
+
+def test_edge_clipped_spawn_reseeds_velocity_on_first_interior_frame() -> None:
+    tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4))
+    tracker.update([blob(4, 200, edge=True)], 1.0)
+    tracker.update([blob(8, 200, edge=True)], 1.0 + DT60)  # biased 240 px/s
+    # First fully visible interior frame moves 10 px -> 600 px/s; re-seeds cleanly.
+    tracks = tracker.update([blob(18, 200, edge=False)], 1.0 + 2 * DT60)
+    assert tracks[0].vx == pytest.approx(600.0)
+
+
+def test_isolated_radius_jump_does_not_freeze_velocity_or_radius() -> None:
+    tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4))
+    tracker.update([blob(200, 200, radius=12.0)], 1.0)
+    tracker.update([blob(192, 200, radius=12.0)], 1.0 + DT60)  # -480 px/s
+    # Isolated giant ball (no other track nearby) moves right-down -> must
+    # immediately update radius and re-seed velocity instead of freezing.
+    tracks = tracker.update([blob(196, 204, radius=20.4)], 1.0 + 2 * DT60)
+    assert tracks[0].radius == pytest.approx(20.4)
+    assert tracks[0].vx == pytest.approx(240.0)
+    assert tracks[0].vy == pytest.approx(240.0)
+    assert tracks[0].merged_frames == 0
+
+
 def test_time_normalized_ema_matches_across_60_and_240_fps() -> None:
     def step_velocity(fps: int) -> float:
         tracker = BallTracker(TrackingSettings(velocity_ema_alpha=0.4, bounce_snap_speed_px_s=0.0))
